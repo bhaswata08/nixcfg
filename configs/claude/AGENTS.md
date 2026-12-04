@@ -83,9 +83,9 @@ Routing:
 Do not announce a dispatch you have not made. "Handing it to a seat" followed by
 your own edit is worse than either choice made honestly.
 
-All three seats default to agy on Gemini 4 Hydrogen and share one Google
-account quota. A review loop or an adversary run spends the same five-hour
-window as the coder, so do not fan reviews out alongside coding jobs.
+The coder runs on agy (Google plan) and the reviewer and adversary on codex
+(ChatGPT Plus), and each falls back to the other plan. Plus is the tighter
+quota, so keep large batches of coding jobs on agy.
 
 You orchestrate. Read the result, judge it, and decide what happens next. A seat
 reporting success is not evidence the work is right, so check the diff.

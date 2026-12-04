@@ -10,44 +10,49 @@ the request in the prompt. Name the seat when it is not `coder`, the default.
 
 ## Seats and models
 
-All three seats default to agy (the antigravity CLI, on the Jio-paid Google
-plan):
+Two plans carry the seats: agy (antigravity CLI, Jio-paid Google plan) and
+codex (Codex CLI, ChatGPT Plus). Each seat falls back to the other plan by
+itself.
 
-- `coder`: `gemini-4-hydrogen-high`
-- `reviewer`: `gemini-4-hydrogen-xhigh`, read-only (agy plan mode)
-- `adversary`: `gemini-4-hydrogen-xhigh`, read-only (agy plan mode)
+| Seat | Default | Fallback |
+|---|---|---|
+| `coder` | agy `gemini-4-hydrogen-high` | codex `gpt-6.2-sol` high |
+| `reviewer` | codex `gpt-6.2-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
+| `adversary` | codex `gpt-6.2-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
 
-The plan covers only Gemini 4 Hydrogen. Neon, Carbon and the Claude models in
-the agy TUI need a paid Google AI Pro or Ultra plan, and `--model` rejects them.
+Astra is the strongest model on either plan (AA Intelligence 62, against
+Hydrogen xhigh's 54), but it spends Plus quota fastest, so it sits on the short
+read-only seats and the long coder turns stay on agy. The Google plan covers
+only Gemini 4 Hydrogen; Neon, Carbon and the Claude models in the agy TUI need
+a paid Google AI Pro or Ultra plan.
 
-`--backend opencode` in the rescue prompt moves a seat to opencode, where the
-seat file picks the model: `coder` muse spark, `reviewer` GLM-5.3-Flash,
+`--backend agy|codex|opencode` in the rescue prompt overrides a seat's default.
+With an explicit backend and no `--model`, agy runs `AGY_MODEL` (Hydrogen high),
+codex runs its own default (`gpt-6.2-sol`) at `CODEX_EFFORT`, and opencode takes
+the model from the seat file: `coder` muse spark, `reviewer` GLM-5.3-Flash,
 `adversary` Kimi K3.1 Pro, all on OpenRouter and billed per token. The
 standalone `review` and `adversarial-review` commands take no `--backend`; set
 `OPENCODE_BACKEND` in the environment instead.
-
-`--backend codex` runs a seat on the Codex CLI, on the ChatGPT plan, so it
-draws on a different quota from agy. Read-only seats run under
-`-s read-only` and `coder` under `-s workspace-write`. Name the model with
-`--model`: `gpt-6.2-astra` scores highest (AA Intelligence 62 at xhigh, against
-Hydrogen's 54), and `gpt-6.2-sol` is the faster everyday model. `CODEX_EFFORT`
-sets the effort. `codex debug models` lists what the plan allows. Reach for
-codex when agy's quota is spent.
 
 `task` accepts `--agent`, `--backend`, `--background`, `--fresh`, `--model`,
 `--resume-last`, `--review-rounds`, `--task-file`, `--wait`, and `--write`.
 
 ## Quota
 
-agy is already paid for; OpenRouter is what costs money. agy quota has a
-five-hour and a weekly window, and the five-hour one runs out first. All three
-seats share it, so a review loop spends the coder's quota. Check the quota panel
-in the agy TUI before a large batch of jobs.
+agy and codex are already paid for; only OpenRouter costs money per call. agy
+has a five-hour and a weekly window, and the five-hour one runs out first; check
+its TUI quota panel. Plus is the tighter of the two plans, so do not move the
+coder onto codex for a large batch. Codex's limit message is matched as
+`usage limit` but has not been seen live yet: if a codex seat fails on its
+quota without falling back to agy, capture the message and add it to
+`TRANSPORT_PATTERNS` in the plugin's `fallback.mjs`.
 
 ## Seat prompts across backends
 
-agy reads none of `~/.config/opencode/agent/<name>.md`. The companion passes
-the prompt body across, but `variant` and `temperature` apply on opencode only.
+agy and codex read none of `~/.config/opencode/agent/<name>.md`. The companion
+passes the prompt body across, but `variant` and `temperature` apply on
+opencode only. Read-only seats run in agy's plan mode or codex's `read-only`
+sandbox.
 
 ## The review loop
 
@@ -55,12 +60,5 @@ A `--write` dispatch whose diff spans more than one file or 30+ changed lines
 sends that diff to the reviewer, and critical and high findings go back to the
 coder. At most two rounds: review, fix, then verify the fixes. The rest is
 reported to you. `--review-rounds 0` turns it off; `--review-rounds N` forces it
-on and caps it at N. A loop that halts (reviewer handoff, coder fallback, or an
-error) is not a pass.
-
-## Fallbacks
-
-When agy cannot be reached, the plugin falls back by itself: `coder` to muse
-spark and `adversary` to Kimi K3.1 Pro, both on OpenRouter. `reviewer` hands
-back to you instead: a job that ends with a `handoff` marker wants you to run
-the review on a Sonnet subagent.
+on and caps it at N. A loop that halts (a seat used its fallback, or an error)
+is not a pass.
