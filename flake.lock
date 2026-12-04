@@ -66,11 +66,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796206379,
-        "narHash": "sha256-Z+u6dgTfVBXKv9xWGMzQif/OOcCyhJhVuqHYYIzYuA0=",
+        "lastModified": 1796309565,
+        "narHash": "sha256-iWVYnOfaPAyAwOsmObU2mZxdvAm70yruQ+hnThl5syw=",
         "owner": "nix-community",
         "repo": "home-manager",
-        "rev": "295f61acff826eaff102259e13a929d6d35bea12",
+        "rev": "782454e2b534532bf0dfbd23227cd9c98a7a7f28",
         "type": "github"
       },
       "original": {
@@ -160,11 +160,11 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1796151197,
-        "narHash": "sha256-kjYkw1SZ73ptXPO+kbPkuxM4OfODvm9jBu6xYmOErVg=",
+        "lastModified": 1796348078,
+        "narHash": "sha256-ALs9IZaPgUSIIUADFcVicxCC1TZwCaqDGbnaW1IbmmU=",
         "owner": "noctalia-dev",
         "repo": "noctalia",
-        "rev": "08c4d509483e66b83da15a3db511307bb5b8ffad",
+        "rev": "2ddbb8b640534d74821305731b39848ed922d26f",
         "type": "github"
       },
       "original": {
@@ -176,11 +176,11 @@
     "opencode-plugin-cc": {
       "flake": false,
       "locked": {
-        "lastModified": 1795153540,
-        "narHash": "sha256-b/kasXnfMAB0gMsKEDrdLT54CII/1JikgGeaSmQOsUA=",
+        "lastModified": 1796365899,
+        "narHash": "sha256-XIb12EUJTKTNfgEv8qTt5pTwzURzs6lO36kh+dusFXg=",
         "owner": "bhaswata08",
         "repo": "opencode-plugin-cc",
-        "rev": "5f3cd83c570e41630a9fc2ce19bfc943aefd3bd1",
+        "rev": "80fecb3173201e832b20708a40709b8a23d1a358",
         "type": "github"
       },
       "original": {

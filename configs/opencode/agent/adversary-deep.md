@@ -1,7 +1,7 @@
 ---
 description: Adversarial reviewer for plans and designs that dispatches its own parallel research subagents to verify claims before reporting typed findings. Read-only.
 mode: all
-model: synthetic/hf:moonshotai/Kimi-K3
+model: openrouter/moonshotai/kimi-k3.1-pro
 temperature: 0.1
 tools:
   write: false

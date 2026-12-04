@@ -49,8 +49,10 @@ answering those makes the plan worse, not better.
    where `$COMPANION` is
    `~/.claude/plugins/cache/tasict-opencode-plugin-cc/opencode/*/scripts/opencode-companion.mjs`.
 
-   The agent is defined at `~/.config/opencode/agent/adversary.md` and runs
-   Kimi K3 on synthetic with writes disabled.
+   The seat defaults to agy on `gemini-4-hydrogen-xhigh` in agy's read-only
+   plan mode. With `--backend opencode` it uses
+   `~/.config/opencode/agent/adversary.md` instead, which runs Kimi K3.1 Pro
+   on OpenRouter with writes disabled.
 
 3. **Poll from the repository directory.** The companion keys job state by
    workspace, so `status` run from anywhere else reports `unknown`. Phase never
@@ -79,10 +81,11 @@ answering those makes the plan worse, not better.
 
 ## Fallbacks
 
-If Kimi K3 is unavailable or rate-limited, fall back to GLM-5.3
-(`synthetic/hf:zai-org/GLM-5.3`), then to Claude Sonnet. Do not fall back to
-muse spark: adversarial critique rewards a strong model, and a weak critic
-produces exactly the invented-objection noise this skill exists to avoid.
+If agy cannot be reached, the plugin falls back to Kimi K3.1 Pro on OpenRouter
+by itself (`adversary-fallback.md`). If that fails too, run the review on Claude
+Sonnet. Do not fall back to muse spark: adversarial critique rewards a strong
+model, and a weak critic produces exactly the invented-objection noise this
+skill exists to avoid.
 
 ## What good output looks like
 

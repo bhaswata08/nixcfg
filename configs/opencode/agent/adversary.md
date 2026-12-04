@@ -1,7 +1,7 @@
 ---
 description: Read-only adversarial reviewer for plans and designs. Finds holes and reports typed findings without editing anything.
 mode: all
-model: synthetic/hf:moonshotai/Kimi-K3
+model: openrouter/moonshotai/kimi-k3.1-pro
 temperature: 0.1
 tools:
   write: false

@@ -83,18 +83,9 @@ Routing:
 Do not announce a dispatch you have not made. "Handing it to a seat" followed by
 your own edit is worse than either choice made honestly.
 
-Two coding jobs may run at once, machine-wide. The companion refuses a third
-and names the jobs holding the slots. Treat that refusal as the answer. The
-cap counts every workspace on the machine, including sessions you cannot see,
-because roughly half the overlap in a week of records came from a second
-Claude Code session working the same repo. `OPENCODE_MAX_CONCURRENT` exists
-for a run that genuinely needs more, not for getting past the cap. Raising it
-for one dispatch is covered in the `delegation` skill.
-
-`reviewer` and `adversary` both spend the same synthetic.new key, and that plan
-allows one agent at a time. Never run them together, and do not run either
-alongside `synclaude`. Review one after the other, or send the second one to
-Sonnet.
+All three seats default to agy on Gemini 4 Hydrogen and share one Google
+account quota. A review loop or an adversary run spends the same five-hour
+window as the coder, so do not fan reviews out alongside coding jobs.
 
 You orchestrate. Read the result, judge it, and decide what happens next. A seat
 reporting success is not evidence the work is right, so check the diff.

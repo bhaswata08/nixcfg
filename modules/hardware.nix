@@ -34,4 +34,34 @@
     enableRootSlice = true;
     enableUserSlices = true;
   };
+
+  # On 2026-12-02 the desktop thrashed for 5 minutes with zram near full and
+  # needed a hard reset. oomd killed nothing, because its limits only cover
+  # nix-daemon. earlyoom watches free RAM and free swap instead of pressure.
+  # It sends SIGTERM when both are below 10%, and SIGKILL below 5%. Browser
+  # tabs and compilers go first. The compositor, the shell bar and the
+  # terminals are protected.
+  services.earlyoom = {
+    enable = true;
+    freeMemThreshold = 10;
+    freeSwapThreshold = 10;
+    enableNotifications = true;
+    extraArgs = [
+      "--prefer"
+      "^(Isolated Web Co|Web Content|cc1plus|rustc|ld|node)$"
+      "--avoid"
+      "^(niri|noctalia|wezterm|herdr|Xwayland|pipewire|wireplumber|systemd|nix-daemon)$"
+    ];
+  };
+
+  # kdump. On a panic, the kernel kexecs into a second copy of itself in the
+  # reserved memory and stops at a rescue shell. Save the dump from there with
+  # `cp /proc/vmcore /var/crash-$(date +%F).vmcore`, then reboot. This also
+  # sets nmi_watchdog=panic and softlockup_panic=1, so hard lockups panic and
+  # get a dump. It does not catch swap thrashing, which earlyoom covers.
+  # 128M (the default) is too small for this initrd.
+  boot.crashDump = {
+    enable = true;
+    reservedMemory = "512M";
+  };
 }

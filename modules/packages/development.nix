@@ -131,6 +131,7 @@ in
     antigravity-ide
     claude-code
     antigravity-cli
+    codex
     gh
     flyctl
   ];
