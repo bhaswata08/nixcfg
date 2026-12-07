@@ -14,4 +14,7 @@
   networking.firewall.interfaces."br-c4a84d77eea4".allowedTCPPorts = [ 28020 28040 ];
   networking.nftables.enable = true;
   # networking.firewall.allowedUDPPorts = [ ... ];
+  networking.extraHosts = ''
+    10.180.145.123 lumen.cdac.in
+  '';
 }
