@@ -15,6 +15,6 @@
   networking.nftables.enable = true;
   # networking.firewall.allowedUDPPorts = [ ... ];
   networking.extraHosts = ''
-    10.180.145.123 lumen.cdac.in
+    10.180.148.183 lumen.cdac.in
   '';
 }
