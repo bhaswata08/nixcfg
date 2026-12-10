@@ -26,20 +26,27 @@ read-only seats and the long coder turns stay on agy. The Google plan covers
 only Gemini 4 Hydrogen; Neon, Carbon and the Claude models in the agy TUI need
 a paid Google AI Pro or Ultra plan.
 
-`--backend agy|codex|opencode` in the rescue prompt overrides a seat's default.
-With an explicit backend and no `--model`, agy runs `AGY_MODEL` (Hydrogen high),
-codex runs its own default (`gpt-6.2-sol`) at `CODEX_EFFORT`, and opencode takes
-the model from the seat file: `coder` muse spark, `reviewer` GLM-5.3-Flash,
-`adversary` Kimi K3.1 Pro, all on OpenRouter and billed per token. The
-standalone `review` and `adversarial-review` commands take no `--backend`; set
-`OPENCODE_BACKEND` in the environment instead.
+`--backend agy|codex` in the rescue prompt overrides a seat's default. With an
+explicit backend and no `--model`, agy runs `AGY_MODEL` (Hydrogen high) and
+codex runs its own default (`gpt-6.2-sol`) at `CODEX_EFFORT`. The standalone
+`review` and `adversarial-review` commands take no `--backend`; they follow the
+`reviewer` and `adversary` seat defaults unless `OPENCODE_BACKEND` is set.
+
+The opencode backend is deprecated as of 2026-12-10. Do not pass
+`--backend opencode`, do not set `OPENCODE_BACKEND=opencode`, and do not
+dispatch to seats that have no agy or codex default (`adversary-deep`,
+`researcher-or`), because those fall through to opencode. Its seats ran on
+OpenRouter and were billed per token: `coder` muse spark, `reviewer`
+GLM-5.3-Flash, `adversary` Kimi K3.1 Pro. Keep `~/.config/opencode/agent/`
+anyway: the companion still reads each seat's prompt from there and prepends it
+to agy and codex dispatches.
 
 `task` accepts `--agent`, `--backend`, `--background`, `--fresh`, `--model`,
 `--resume-last`, `--review-rounds`, `--task-file`, `--wait`, and `--write`.
 
 ## Quota
 
-agy and codex are already paid for; only OpenRouter costs money per call. agy
+agy and codex are already paid for, so no dispatch costs money per call. agy
 has a five-hour and a weekly window, and the five-hour one runs out first; check
 its TUI quota panel. Plus is the tighter of the two plans, so do not move the
 coder onto codex for a large batch. Codex's limit message is matched as
@@ -50,8 +57,8 @@ quota without falling back to agy, capture the message and add it to
 ## Seat prompts across backends
 
 agy and codex read none of `~/.config/opencode/agent/<name>.md`. The companion
-passes the prompt body across, but `variant` and `temperature` apply on
-opencode only. Read-only seats run in agy's plan mode or codex's `read-only`
+passes the prompt body across, but `variant` and `temperature` applied on the
+deprecated opencode backend only and are now ignored. Read-only seats run in agy's plan mode or codex's `read-only`
 sandbox.
 
 ## The review loop

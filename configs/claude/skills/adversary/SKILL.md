@@ -50,18 +50,13 @@ answering those makes the plan worse, not better.
    `~/.claude/plugins/cache/tasict-opencode-plugin-cc/opencode/*/scripts/opencode-companion.mjs`.
 
    The seat defaults to codex `gpt-6.2-astra` at xhigh in codex's read-only
-   sandbox. With `--backend opencode` it uses
-   `~/.config/opencode/agent/adversary.md` instead, which runs Kimi K3.1 Pro
-   on OpenRouter with writes disabled.
+   sandbox. Do not pass `--backend opencode`: that backend is deprecated (see
+   the `delegation` skill).
 
 3. **Poll from the repository directory.** The companion keys job state by
    workspace, so `status` run from anywhere else reports `unknown`. Phase never
-   changes mid-run, so a heartbeat proves nothing; check real progress through
-   the opencode session message API instead:
-
-   ```
-   curl -s http://127.0.0.1:4096/session/<session-id>/message
-   ```
+   changes mid-run, so a heartbeat proves nothing on its own. Wait for the job
+   to finish and read it with `node "$COMPANION" result <job-id>`.
 
 4. **Verify the job actually did something.** The companion reports `completed`
    when the process exits, including when the model was rate-limited or cut off
