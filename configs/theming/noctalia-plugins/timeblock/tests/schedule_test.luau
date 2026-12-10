@@ -296,13 +296,18 @@ do
                 skipped = false,
                 templateId = "tplA",
             }
-        }
+        },
+        todos = {
+            { id = "td1", text = "call", done = true },
+            { id = "td2", text = "email", done = false },
+        },
     }
 
     local stSame, changedSame = schedule.ensureToday(initState, "2026-10-21", 3, makeNewId("ens_"))
     check("ensureToday same date changed is false", changedSame == false)
     check("ensureToday same date blocks count unchanged", #stSame.today.blocks == 1)
     check("ensureToday same date block untouched", stSame.today.blocks[1].id == "custom1")
+    check("ensureToday same date keeps todos", #stSame.today.todos == 2)
 
     local stNext, changedNext = schedule.ensureToday(initState, "2026-10-22", 4, makeNewId("ens_"))
     check("ensureToday new date changed is true", changedNext == true)
@@ -310,6 +315,17 @@ do
     check("ensureToday new date blocks regenerated", #stNext.today.blocks == 2)
     check("ensureToday new date block 1 templateId", stNext.today.blocks[1].templateId == "tplA")
     check("ensureToday new date block 2 templateId", stNext.today.blocks[2].templateId == "tplB")
+    check("ensureToday new date rolls over only undone todos", #stNext.today.todos == 1)
+    check("ensureToday rolled-over todo keeps id and text", stNext.today.todos[1].id == "td2" and stNext.today.todos[1].text == "email")
+    check("ensureToday rolled-over todo stays undone", stNext.today.todos[1].done == false)
+    check("ensureToday rolled-over todo is a copy", stNext.today.todos[1] ~= initState.today.todos[2])
+    check("ensureToday tolerates missing todos", #schedule.ensureToday({ template = {}, today = { date = "x", blocks = {} } } :: any, "y", 0, makeNewId("e2_")).today.todos == 0)
+
+    local reset = schedule.resetToday(initState.today, initState.template, "2026-10-21", 3, makeNewId("rst_"))
+    check("resetToday regenerates blocks", #reset.blocks == 2)
+    check("resetToday keeps todos", #reset.todos == 2 and reset.todos[1].text == "call" and reset.todos[1].done == true)
+    check("resetToday copies todos", reset.todos[1] ~= initState.today.todos[1])
+    check("resetToday tolerates missing todos", #schedule.resetToday({ date = "x", blocks = {} } :: any, {}, "x", 0, makeNewId("r2_")).todos == 0)
 end
 
 -- 4. active

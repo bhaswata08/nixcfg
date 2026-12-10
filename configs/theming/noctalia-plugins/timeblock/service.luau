@@ -71,7 +71,7 @@ function onIpc(event: string, payload: string?)
     elseif action == "resetToday" then
         local _, _, date, weekday = store.now()
         store.mutate(function(s)
-            s.today = schedule.generateToday(s.template, date, weekday, store.newId)
+            s.today = schedule.resetToday(s.today, s.template, date, weekday, store.newId)
             return s
         end)
     end

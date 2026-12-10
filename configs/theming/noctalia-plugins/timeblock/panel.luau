@@ -2,9 +2,118 @@
 local editor = require("./lib/editor.luau")
 local schedule = require("./lib/schedule.luau")
 local store = require("./lib/store.luau")
+local todos = require("./lib/todos.luau")
 
+local render: () -> ()
 
-local function render()
+-- Inputs are uncontrolled: `value` seeds a field once per key. A new key gives
+-- a fresh, empty add box after each submit (and refocuses it).
+local addNonce = 0
+
+local function mutateTodos(fn: ({any}) -> {any})
+    store.mutate(function(s)
+        s.today.todos = fn(s.today.todos or {})
+        return s
+    end)
+end
+
+local function todoRow(t: any)
+    return ui.row({
+        key = "todo_row_" .. t.id,
+        gap = 4,
+        align = "center",
+        opacity = t.done and 0.55 or 1.0,
+    }, {
+        ui.button({
+            glyph = t.done and "square-check" or "square",
+            variant = "ghost",
+            controlSize = "sm",
+            tooltip = t.done and "Mark as not done" or "Mark as done",
+            onClick = function()
+                mutateTodos(function(list)
+                    return todos.toggle(list, t.id)
+                end)
+            end,
+        }),
+        editor.withTooltip("Press Enter to save.", ui.input({
+            key = string.format("todo_%s_%d", t.id, editor.getNonce(t.id, "todo")),
+            value = t.text,
+            flexGrow = 1,
+            controlSize = "sm",
+            frameVisible = false,
+            onSubmit = function(newVal: string)
+                if string.match(newVal, "^%s*$") then
+                    -- Blank text is rejected: put the old text back.
+                    editor.bumpNonce(t.id, "todo")
+                    render()
+                    return
+                end
+                mutateTodos(function(list)
+                    return todos.rename(list, t.id, newVal)
+                end)
+            end,
+        }), 1),
+        ui.button({
+            glyph = "trash",
+            variant = "ghost",
+            controlSize = "sm",
+            tooltip = "Remove from today's checklist",
+            onClick = function()
+                mutateTodos(function(list)
+                    return todos.remove(list, t.id)
+                end)
+            end,
+        }),
+    })
+end
+
+local function checklistColumn(list: {any})
+    local doneCount = 0
+    local rows = {}
+    for _, t in ipairs(list) do
+        if t.done then
+            doneCount += 1
+        end
+        table.insert(rows, todoRow(t))
+    end
+    if #rows == 0 then
+        table.insert(rows, ui.label({
+            text = "Nothing yet. Type a task above and press Enter.",
+            color = "on_surface_variant",
+            fontSize = 12,
+        }))
+    end
+
+    return ui.column({ width = 380, gap = 8, padding = 8, radius = 8, fill = "surface_variant/0.3" }, {
+        ui.row({ gap = 6, align = "center" }, {
+            ui.label({ text = "Today's checklist", fontWeight = "bold", flexGrow = 1 }),
+            ui.label({
+                text = string.format("%d/%d", doneCount, #list),
+                color = "on_surface_variant",
+                fontSize = 12,
+            }),
+        }),
+        editor.withTooltip("Clears at midnight. Press Enter to add.", ui.input({
+            key = "todo_add_" .. addNonce,
+            placeholder = "Add a task…",
+            focus = addNonce > 0,
+            flexGrow = 1,
+            controlSize = "sm",
+            onSubmit = function(newVal: string)
+                if string.match(newVal, "^%s*$") then
+                    return
+                end
+                addNonce += 1
+                mutateTodos(function(l)
+                    return todos.add(l, newVal, store.newId)
+                end)
+            end,
+        })),
+        ui.scroll({ flexGrow = 1, gap = 4 }, rows),
+    })
+end
+
+function render()
     local state = store.load()
     local nowMin = store.now()
     local pushInc = state.pushIncrement or 15
@@ -60,7 +169,7 @@ local function render()
             onClick = function()
                 local _, _, date, weekday = store.now()
                 store.mutate(function(s)
-                    s.today = schedule.generateToday(s.template, date, weekday, store.newId)
+                    s.today = schedule.resetToday(s.today, s.template, date, weekday, store.newId)
                     return s
                 end)
             end,
@@ -227,11 +336,16 @@ local function render()
                 end,
             }),
         }),
-        actionRow,
-        manageRow,
-        ui.separator({ thickness = 1, color = "outline_variant/0.5" }),
-        ui.scroll({ flexGrow = 1, gap = 6 }, blockRows),
-        addBlockRow,
+        ui.row({ gap = 16, flexGrow = 1 }, {
+            ui.column({ gap = 12, flexGrow = 1 }, {
+                actionRow,
+                manageRow,
+                ui.separator({ thickness = 1, color = "outline_variant/0.5" }),
+                ui.scroll({ flexGrow = 1, gap = 6 }, blockRows),
+                addBlockRow,
+            }),
+            checklistColumn(state.today.todos or {}),
+        }),
     }))
 end
 

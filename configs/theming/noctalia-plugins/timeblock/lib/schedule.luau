@@ -13,12 +13,21 @@ export type Block = {
     templateId: string?,
 }
 
+export type Todo = {
+    id: string,
+    text: string,
+    done: boolean,
+}
+
+export type Today = {
+    date: string,
+    blocks: {Block},
+    todos: {Todo},
+}
+
 export type State = {
     template: {Block},
-    today: {
-        date: string,
-        blocks: {Block},
-    },
+    today: Today,
     notifyTransitions: boolean,
     pushIncrement: number,
     defaultBlockMinutes: number,
@@ -62,6 +71,7 @@ function schedule.defaultState(): State
         today = {
             date = "",
             blocks = {},
+            todos = {},
         },
         notifyTransitions = false,
         pushIncrement = 15,
@@ -184,6 +194,7 @@ function schedule.importV4(raw: string?, decode: ((string) -> any?)?): State
         today = {
             date = todayDate,
             blocks = todayBlocks,
+            todos = {},
         },
         notifyTransitions = notifyTransitions,
         pushIncrement = pushIncrement,
@@ -192,7 +203,7 @@ function schedule.importV4(raw: string?, decode: ((string) -> any?)?): State
     }
 end
 
-function schedule.generateToday(template: {Block}, date: string, weekday: number, newId: () -> string): { date: string, blocks: {Block} }
+function schedule.generateToday(template: {Block}, date: string, weekday: number, newId: () -> string): Today
     local out = {}
     for _, t in ipairs(template) do
         local include = true
@@ -215,7 +226,21 @@ function schedule.generateToday(template: {Block}, date: string, weekday: number
     return {
         date = date,
         blocks = schedule.sorted(out),
+        todos = {},
     }
+end
+
+-- "Reset today": rebuild the blocks from the template but keep today's
+-- checklist. A date change (ensureToday) drops done items and rolls the
+-- rest over.
+function schedule.resetToday(today: Today, template: {Block}, date: string, weekday: number, newId: () -> string): Today
+    local fresh = schedule.generateToday(template, date, weekday, newId)
+    local kept = {}
+    for _, t in ipairs(today.todos or {}) do
+        table.insert(kept, { id = t.id, text = t.text, done = t.done })
+    end
+    fresh.todos = kept
+    return fresh
 end
 
 function schedule.ensureToday(state: State, date: string, weekday: number, newId: () -> string): (State, boolean)
@@ -224,6 +249,12 @@ function schedule.ensureToday(state: State, date: string, weekday: number, newId
     end
 
     local newToday = schedule.generateToday(state.template, date, weekday, newId)
+    -- Unfinished checklist items roll over to the new day; done ones drop.
+    for _, t in ipairs(state.today.todos or {}) do
+        if not t.done then
+            table.insert(newToday.todos, { id = t.id, text = t.text, done = false })
+        end
+    end
     local newState: State = {
         template = state.template,
         today = newToday,

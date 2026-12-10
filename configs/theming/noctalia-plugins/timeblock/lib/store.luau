@@ -1,5 +1,6 @@
 -- store.luau — persistence and state management for Time Blocks plugin (Luau)
 local schedule = require("./schedule.luau")
+local todos = require("./todos.luau")
 
 export type Block = {
     id: string,
@@ -15,10 +16,7 @@ export type Block = {
 
 export type State = {
     template: {Block},
-    today: {
-        date: string,
-        blocks: {Block},
-    },
+    today: schedule.Today,
     notifyTransitions: boolean,
     pushIncrement: number,
     defaultBlockMinutes: number,
@@ -150,6 +148,7 @@ function store.load(): State
                     today = {
                         date = todayDate,
                         blocks = schedule.sorted(schedule.normalize(todayBlocks, false, store.newId)),
+                        todos = todos.normalize(today.todos, store.newId),
                     },
                     notifyTransitions = parsed.notifyTransitions == true,
                     pushIncrement = type(parsed.pushIncrement) == "number" and parsed.pushIncrement or 15,

@@ -11,6 +11,7 @@ The plugin exposes five v5 entries:
 - **`bhaswata/timeblock:core`** — Headless background service handling IPC commands, transition notifications, and midnight rollover persistence.
 - **`bhaswata/timeblock:bar`** — Compact bar widget displaying the current block's label and time remaining (e.g. `Scrum · 25m left`), or `Unscheduled` (`· next in …` during gaps). Left-click toggles the main panel; right-click toggles the quick-actions panel.
 - **`bhaswata/timeblock:panel`** — Main panel containing quick override buttons and the editable list of today's blocks (label, start/end times in `HH:MM`, color role, skip toggle, delete).
+  A **Today's checklist** column sits beside the blocks: add with Enter, check off, rename, delete. At midnight rollover, done items drop and unfinished ones carry over to the new day; **Reset today** keeps the whole list.
 - **`bhaswata/timeblock:actions`** — Low-friction quick-actions panel with buttons for `End now`, `Insert now`, `+<pushIncrement>m` (e.g. `+15m`), and `Reset today`.
 - **`bhaswata/timeblock:template`** — Standing template editor allowing blocks to recur on specific weekdays (Sunday through Saturday).
 

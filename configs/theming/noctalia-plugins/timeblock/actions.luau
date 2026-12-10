@@ -57,7 +57,7 @@ local function render()
             onClick = function()
                 local _, _, date, weekday = store.now()
                 store.mutate(function(s)
-                    s.today = schedule.generateToday(s.template, date, weekday, store.newId)
+                    s.today = schedule.resetToday(s.today, s.template, date, weekday, store.newId)
                     return s
                 end)
                 panel.close()
