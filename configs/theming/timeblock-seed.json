@@ -1,0 +1,144 @@
+{
+  "defaultBlockMinutes": 30,
+  "defaultColor": "primary",
+  "notifyTransitions": false,
+  "pushIncrement": 15,
+  "template": [
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 600,
+      "id": "blk-ms48q0a5-8f8y",
+      "label": "Scrum",
+      "notes": "",
+      "start": 540
+    },
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 615,
+      "id": "blk-ms48q0a5-5kra",
+      "label": "Triage",
+      "notes": "",
+      "start": 600
+    },
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 720,
+      "id": "blk-ms48q0a5-dyv9",
+      "label": "Anchor A",
+      "notes": "Torch portfolio",
+      "start": 615
+    },
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 780,
+      "id": "blk-ms48q0a5-bc81",
+      "label": "Anchor B",
+      "notes": "Optimizer series",
+      "start": 720
+    },
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 810,
+      "id": "blk-ms48q0a5-20ao",
+      "label": "Lunch",
+      "notes": "",
+      "start": 780
+    },
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 930,
+      "id": "blk-ms48q0a5-293r",
+      "label": "Slump",
+      "notes": "Math book",
+      "start": 810
+    },
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 1050,
+      "id": "blk-ms48q0a5-ik41",
+      "label": "Elastic Slot",
+      "notes": "",
+      "start": 930
+    },
+    {
+      "color": "primary",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "end": 1135,
+      "id": "blk-ms48q0a5-9kcv",
+      "label": "Buffer",
+      "notes": "",
+      "start": 1050
+    }
+  ]
+}

@@ -169,12 +169,11 @@ cd ~/.config/opencode && npm install
 
 ### Noctalia Time Blocks plugin
 
-In Noctalia v5, plugins are managed and enabled directly through declarative
-configuration (`configs/theming/noctalia.toml` under `[plugins]`), so manual
-enablement via `~/.config/noctalia/plugins.json` or the settings UI is no longer
-required. On first launch, the plugin automatically imports any existing v4
-state from `~/.config/noctalia/plugins/timeblock/settings.json`. Persistent state
-is stored at `~/.local/state/noctalia/plugins/data/bhaswata/timeblock/state.json`.
+Noctalia v5 enables the plugin from `configs/theming/noctalia.toml` under
+`[plugins]`. Its state lives in
+`~/.local/state/noctalia/plugins/data/bhaswata/timeblock/state.json`. On a
+fresh machine, `just switch` seeds that file with the day template from
+`configs/theming/timeblock-seed.json`. It never overwrites an existing file.
 
 ## 8. Notes
 
