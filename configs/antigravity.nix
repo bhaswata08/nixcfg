@@ -83,6 +83,18 @@ let
     "command(npx)"
     "command(mkdir)"
     "command(touch)"
+
+    # Terminal sandbox mounts. agy's sandbox builds a fresh root holding only
+    # FHS paths (/bin, /usr, /lib64, /etc) plus a few store paths, then
+    # re-execs agy inside it. On NixOS that exec fails with
+    # `sbox: exec /proc/self/exe: no such file or directory`, because agy's
+    # ELF interpreter (glibc's ld-linux) lives in /nix/store and is not
+    # mounted; agy reports it as "connecting to sandbox server: connection
+    # reset by peer". Every command it would run (bash, git, coreutils) lives
+    # there too. read_file rules become read-only bind mounts, so these two
+    # make the sandbox start. Found by strace, 2026-12-10, agy 1.5.21.
+    "read_file(/nix/store)"
+    "read_file(/run/current-system)"
   ];
 
   # Verified against agy 1.1.19 on 2026-09-07: a deny rule beats
@@ -95,7 +107,8 @@ let
   #
   # It catches accidents, not intent: `command(node)` is allowed above, so
   # anything here is still reachable through `node -e`. Only the terminal
-  # sandbox would close that, and it does not currently start on this machine.
+  # sandbox would close that. It starts here since the read_file mounts above
+  # (2026-12-10), but the runner does not pass `--sandbox` yet.
   #
   # Matching is by argument prefix, so `command(git push)` covers
   # `git push --force origin main` but nothing rewrites the command first. A
