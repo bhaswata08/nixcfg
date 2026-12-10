@@ -30,7 +30,7 @@
     pciutils
     usbutils
     powertop
-    nvtopPackages.full
+    nvtop
     vulkan-tools
     steam-run
     flatpak
