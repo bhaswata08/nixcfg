@@ -14,15 +14,17 @@ in
   # endpoints there: /health, /generate and /stream.
   #
   # This service answers those three and forwards the actual synthesis to the
-  # kokoro-fastapi container in modules/daemons.nix, which already holds
-  # Kokoro-82M in memory for tts.nvim. Running the addon's own bundled server
-  # instead would load a second copy of the same weights plus a second PyTorch
-  # runtime, about 1.1 GiB, to serve a model that is already resident.
+  # TTS server on 127.0.0.1:8880, which already holds a model in memory for
+  # tts.nvim. That was a kokoro-fastapi container until 2026-12-08 and is now
+  # Phonon (configs/phonon-tts.nix), which serves the same API, so the addon
+  # speaks with Phonon's Hadley voice whatever voice its dropdown shows.
+  # Running the addon's own bundled server instead would load a second copy of
+  # Kokoro plus a second PyTorch runtime, about 1.1 GiB.
   #
-  # The addon plays the /stream PCM at a hardcoded 22050 Hz while kokoro
-  # synthesizes at 24000, which made the original pair run 8.8% slow in both
-  # halves at once. The adapter resamples to cancel that out. server.py has the
-  # detail.
+  # The addon plays the /stream PCM at a hardcoded 22050 Hz while the upstream
+  # synthesizes at 24000 (Kokoro and Phonon alike), which made the original pair
+  # run 8.8% slow in both halves at once. The adapter resamples to cancel that
+  # out. server.py has the detail.
   #
   # A user service because the project and its uv venv live under /home/bhaswata.
   # The project is not in this repo and is not managed by Nix: Nix owns the unit,

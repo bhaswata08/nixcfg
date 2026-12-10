@@ -6,17 +6,9 @@
   # launcher and runner (configs/rofi.nix), and kidex had been crash-looping
   # out of its restart limit, so its index was never there to search.
 
-  # Local text-to-speech for tts.nvim (configs/nvim/lua/plugins/tts.lua). It
-  # speaks the OpenAI /v1/audio/speech API, so the plugin's openai backend
-  # reaches it with no API key. Loopback only.
-  virtualisation.oci-containers = {
-    backend = "docker";
-    containers.kokoro-tts = {
-      image = "ghcr.io/remsky/kokoro-fastapi-cpu:v0.9.0";
-      ports = [ "127.0.0.1:8880:8880" ];
-      autoStart = true;
-    };
-  };
+  # The kokoro-fastapi container that served text-to-speech on 127.0.0.1:8880
+  # lived here. Phonon replaced it on 2026-12-08 as a home-manager user
+  # service on the same port and API: configs/phonon-tts.nix.
 
   systemd.services.flatpak-repo = {
     wantedBy = [ "multi-user.target" ];
