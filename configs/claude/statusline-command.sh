@@ -7,8 +7,7 @@ input=$(cat)
 # --- Extract fields ---
 cwd=$(echo "$input" | jq -r '.cwd // .workspace.current_dir // empty')
 model=$(echo "$input" | jq -r '.model.display_name // empty')
-used_pct=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
-remaining_pct=$(echo "$input" | jq -r '.context_window.remaining_percentage // empty')
+ctx_tokens=$(echo "$input" | jq -r '.context_window.total_input_tokens // empty')
 
 # --- Directory: truncate to 3 levels, replace HOME with ~ ---
 if [ -n "$cwd" ]; then
@@ -31,9 +30,9 @@ if git -C "${cwd:-$(pwd)}" rev-parse --git-dir >/dev/null 2>&1; then
 
   # Count modified, staged, untracked
   git_porcelain=$(git -C "${cwd:-$(pwd)}" status --porcelain 2>/dev/null)
-  modified=$(echo "$git_porcelain" | grep -c '^.M' 2>/dev/null || echo 0)
-  staged=$(echo "$git_porcelain"   | grep -c '^[MADRC]' 2>/dev/null || echo 0)
-  untracked=$(echo "$git_porcelain" | grep -c '^??' 2>/dev/null || echo 0)
+  modified=$(echo "$git_porcelain" | grep -c '^.M')
+  staged=$(echo "$git_porcelain"   | grep -c '^[MADRC]')
+  untracked=$(echo "$git_porcelain" | grep -c '^??')
 
   parts=""
   [ "$staged" -gt 0 ]    && parts="${parts}+${staged}"
@@ -52,18 +51,21 @@ GREEN="\033[38;2;166;227;161m"      # green #a6e3a1
 RED="\033[38;2;243;139;168m"        # red #f38ba8
 SUBTEXT="\033[38;2;166;173;200m"    # subtext0 #a6adc8
 
-# --- Context bar ---
+# --- Context size ---
+# Absolute tokens, not a percentage: with a 1M window, 50% is 500k, far past
+# the ~150k handoff point in ~/AGENTS.md. Peach at 150k (look for a clean
+# seam to hand off), red at 300k (each turn costs ~3x what it did at 100k).
 ctx_part=""
-if [ -n "$used_pct" ]; then
-  used_int=$(printf '%.0f' "$used_pct")
-  if [ "$used_int" -ge 80 ]; then
+if [ -n "$ctx_tokens" ] && [ "$ctx_tokens" -gt 0 ] 2>/dev/null; then
+  ctx_k=$(( (ctx_tokens + 500) / 1000 ))
+  if [ "$ctx_tokens" -ge 300000 ]; then
     ctx_color="$RED"
-  elif [ "$used_int" -ge 50 ]; then
+  elif [ "$ctx_tokens" -ge 150000 ]; then
     ctx_color="$PEACH"
   else
     ctx_color="$GREEN"
   fi
-  ctx_part="${ctx_color}ctx:${used_int}%${RESET}"
+  ctx_part="${ctx_color}ctx ${ctx_k}k${RESET}"
 fi
 
 # --- Assemble output ---

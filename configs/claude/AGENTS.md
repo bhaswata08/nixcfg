@@ -120,7 +120,40 @@ as something you spend.
   seam, finish the thought, report, and start fresh rather than pressing on.
   Prefer that to riding a session down into repeated compaction, which costs
   the tokens anyway and loses detail while doing it. Carry what the next
-  session needs in the report, or in a memory file if it outlives the task.
+  session needs in the report, or in a memory file if it outlives the task:
+  the decision, the current state, and the next command to run.
+- The status line shows the context as `ctx 153k` and turns peach at 150k.
+  That colour is the cue to look for the seam.
+
+# Long-running jobs
+
+Training runs, builds, downloads and remote jobs over ssh take minutes to
+hours. Do not watch them by hand. Repeated `sleep`, `tail` and `ssh host tail`
+calls each cost a full model turn on a context that only grows, and in this
+machine's transcripts they make up the bulk of the deepest sessions.
+
+- Start the job detached (`run_in_background`, `nohup`, or `tmux`/`systemd-run`
+  on the remote host) and write its output to a log file.
+- Then start one watcher that wakes you only when something changes:
+  `run_in_background` for a local command, which re-invokes you when it exits,
+  or the Monitor tool on a filtered stream such as
+  `ssh host 'tail -F run.log' | grep --line-buffered -E 'Traceback|Error|OOM|done|saved'`.
+- Define the three events up front: completion, failure, and a stall (no new
+  log line or no progress for a stated number of minutes). React to those, not
+  to a timer.
+- Keep the job ID or PID, the host, and the log path in the report and in any
+  handoff, so a later session can investigate without rediscovering them.
+- Check in by hand only when the user asks for a status or a watcher fires.
+- Checkpoint/resume is the default for every training run (user, 2026-10-13).
+  A launcher saves checkpoints at a regular interval and, when relaunched,
+  resumes from the latest one instead of starting over. Resume must reproduce
+  an uninterrupted run (model, optimizer, LR schedule, data position, RNG
+  state), and that is tested before the run relies on it. Write checkpoints
+  atomically (temp file, then rename) and keep the last two. A job without
+  checkpointing needs an explicit reason, stated to the user before launch.
+- Back up results off the remote machine while the job runs, not only at the
+  end, and verify the backup (checksums or a real exit code), not just that
+  the sync command ran.
 
 # Reporting when you stop
 

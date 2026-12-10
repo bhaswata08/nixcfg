@@ -8,18 +8,23 @@
 
 let
   opencodePluginSrc = inputs.opencode-plugin-cc;
-  pluginJson = builtins.fromJSON (builtins.readFile "${opencodePluginSrc}/plugins/opencode/.claude-plugin/plugin.json");
+  pluginJson = builtins.fromJSON (
+    builtins.readFile "${opencodePluginSrc}/plugins/opencode/.claude-plugin/plugin.json"
+  );
   pluginVersion = pluginJson.version;
 
-  claudeSessionIndexPkg = pkgs.runCommand "claude-session-index" {
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-  } ''
-    mkdir -p $out/bin $out/lib/claude-session-index
-    cp -r ${./claude/session-index}/* $out/lib/claude-session-index/
-    rm -rf $out/lib/claude-session-index/__pycache__
-    makeWrapper ${pkgs.python3}/bin/python3 $out/bin/claude-session-index \
-      --add-flags "$out/lib/claude-session-index/cli.py"
-  '';
+  claudeSessionIndexPkg =
+    pkgs.runCommand "claude-session-index"
+      {
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+      }
+      ''
+        mkdir -p $out/bin $out/lib/claude-session-index
+        cp -r ${./claude/session-index}/* $out/lib/claude-session-index/
+        rm -rf $out/lib/claude-session-index/__pycache__
+        makeWrapper ${pkgs.python3}/bin/python3 $out/bin/claude-session-index \
+          --add-flags "$out/lib/claude-session-index/cli.py"
+      '';
 
   claudeDefaultsJson = builtins.toJSON {
     enforce = {
@@ -33,12 +38,17 @@ let
         # zero times, while their schemas cost context in every session. Flip
         # back to `true` if library-doc lookups start earning their keep.
         "context7@claude-plugins-official" = false;
-        "code-simplifier@claude-plugins-official" = true;
+        "code-simplifier@claude-plugins-official" = false;
       };
       statusLine = {
         type = "command";
         command = "bash ${config.home.homeDirectory}/.claude/statusline-command.sh";
       };
+      # Load AGENTS.md beside CLAUDE.md. The default, claude-md-or-agents-md,
+      # loads AGENTS.md only where a project has no CLAUDE.md, so every repo
+      # with its own CLAUDE.md (nixcfg included) silently dropped ~/AGENTS.md
+      # and the soul.md it imports. Shown as "Project instructions" in /config.
+      instructionFiles = "claude-md-and-agents-md";
     };
     # Read-only commands that show up constantly in transcripts and can never
     # mutate anything. Every entry here is one permission prompt that stops
@@ -106,6 +116,37 @@ let
       model = "opus";
       effortLevel = "medium";
       theme = "auto";
+      agentPushNotifEnabled = true;
+      inputNeededNotifEnabled = true;
+      skipDangerousModePermissionPrompt = true;
+      # Context for the auto-mode classifier. Seeded, not enforced, because
+      # Claude Code's own auto-mode setup rewrites it.
+      autoMode.environment = [
+        "### Org-wide"
+        "**Organization**: None configured"
+        "**Cloud provider(s)**: None configured"
+        "**Repository visibility**: Public — bhaswata08/nixcfg (github.com)"
+        "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary"
+        "**Secrets management**: None configured"
+        "**Default / protected branches**: work-pc (default); main is abandoned; no rulesets or protected branches listed by gh"
+        "**CI/CD deploy targets**: None configured"
+        "**Network posture**: None configured"
+        "**Source control**: The nixcfg repo (bhaswata08/nixcfg, public) and its remotes (origin on github.com, and the local no-mistakes remote under ~/.no-mistakes/repos/) only"
+        "**Trusted internal domains**: None configured"
+        "**Trusted cloud buckets**: None configured"
+        "**Key internal services**: None configured"
+        "**Internal package registry**: None configured"
+        "**Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and share only with audiences cleared at the [named+specifics] bar; note repo has /secrets/ and /keys/ gitignore patterns suggesting local secret material may exist under those paths"
+        "**Data retention / declassification**: None configured"
+        "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment"
+        "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic"
+        "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment"
+        "### User-specific"
+        "**Primary use of Claude Code**: software development (NixOS system configuration / dotfiles management)"
+        "**Trusted repo**: /home/bhaswata/dotfiles/nixcfg (bhaswata08/nixcfg, public — since public, only this repo's own work is appropriate to push there; secrets and sensitive data are never cleared into it by visibility alone) and its remotes (origin, no-mistakes local)"
+        "**Org-specific CLIs**: None configured — routine local tools observed: nix, herdr, no-mistakes, nu, nvim_rt, niri, nh (repo/user-specific, not org-confirmed)"
+        "routine under /home/bhaswata/dotfiles/nixcfg/ prefix"
+      ];
       # Bash timeouts. The 2 minute stock default expired 12 times and the 10
       # minute ceiling 7 more, always on the same three things: `nh os build`,
       # docker pulls, and ssh work against ACRserver1. A timeout kills the
@@ -132,10 +173,15 @@ in
 
   # Global agent instructions. One copy lives at ~/AGENTS.md, which is what
   # both Claude Code profiles read: Claude Code walks up from the working
-  # directory to $HOME collecting AGENTS.md and CLAUDE.md without deduping
-  # identical content, so a second copy at ~/.claude/CLAUDE.md would load this
-  # file and the soul.md it imports twice every session. ~/AGENTS.md covers
-  # every directory under /home/bhaswata, and non-Claude agents pick it up too.
+  # directory to $HOME collecting instruction files without deduping identical
+  # content, so a second copy at ~/.claude/CLAUDE.md would load this file and
+  # the soul.md it imports twice every session. ~/AGENTS.md covers every
+  # directory under /home/bhaswata, and non-Claude agents pick it up too.
+  #
+  # This relies on instructionFiles = "claude-md-and-agents-md" in the
+  # enforced settings below. Under the default mode Claude Code reads AGENTS.md
+  # only where a project has no CLAUDE.md, which drops this file in any repo
+  # that has one.
   home.file."AGENTS.md".source = ./claude/AGENTS.md;
 
   # Default prose style, inlined by AGENTS.md via Claude Code's @path import.
@@ -172,8 +218,11 @@ in
   # CLAUDE_CONFIG_DIR here, which gives that account its own credentials while
   # sharing everything else with ~/.claude (see claudePersonalShared below).
   # Neither CLAUDE.md nor soul.md is mirrored here: ~/AGENTS.md already covers
-  # this profile's working directories, and AGENTS.md imports soul.md as
-  # @~/.claude/soul.md, an absolute path both profiles read.
+  # this profile's working directories (settings.json, and with it
+  # instructionFiles, is shared below), and AGENTS.md imports soul.md as
+  # @~/.claude/soul.md, an absolute path both profiles read. Both profiles get
+  # the same instructions only while neither has a user-level CLAUDE.md of its
+  # own; claudePersonalShared warns if one appears.
   home.file.".claude-personal/skills" = {
     source = ./claude/skills;
     recursive = true;
@@ -186,8 +235,10 @@ in
   # The 'current' symlink provides a stable path across generations while
   # keeping the versioned directory available for tools that reference it.
   home.file.".claude/plugins/marketplaces/tasict-opencode-plugin-cc".source = opencodePluginSrc;
-  home.file.".claude/plugins/cache/tasict-opencode-plugin-cc/opencode/${pluginVersion}".source = "${opencodePluginSrc}/plugins/opencode";
-  home.file.".claude/plugins/cache/tasict-opencode-plugin-cc/opencode/current".source = "${opencodePluginSrc}/plugins/opencode";
+  home.file.".claude/plugins/cache/tasict-opencode-plugin-cc/opencode/${pluginVersion}".source =
+    "${opencodePluginSrc}/plugins/opencode";
+  home.file.".claude/plugins/cache/tasict-opencode-plugin-cc/opencode/current".source =
+    "${opencodePluginSrc}/plugins/opencode";
 
   home.packages = [
     claudeSessionIndexPkg
@@ -256,9 +307,11 @@ in
   # Register claude-session-index background hook in hooks.SessionStart.
   # claudeSessionIndexPkg is in home.packages, so the profile bin is the stable
   # path across generations and needs no symlink of its own.
-  home.activation.claudeSessionIndexHook = lib.hm.dag.entryAfter [ "writeBoundary" "linkGeneration" ] ''
-    ${pkgs.python3}/bin/python3 ${./claude/session-index/settings_updater.py} hook "${config.home.profileDirectory}/bin/claude-session-index"
-  '';
+  home.activation.claudeSessionIndexHook =
+    lib.hm.dag.entryAfter [ "writeBoundary" "linkGeneration" ]
+      ''
+        ${pkgs.python3}/bin/python3 ${./claude/session-index/settings_updater.py} hook "${config.home.profileDirectory}/bin/claude-session-index"
+      '';
 
   # Enforce declared plugins and statusLine in settings.json, and seed defaults
   # (model, effortLevel, theme, modelSettings) if absent without clobbering user choices.
@@ -295,5 +348,12 @@ in
       fi
       ln -sfn "$W/$n" "$P/$n"
     done
+    # One instruction set for both accounts lives in ~/AGENTS.md. A user-level
+    # CLAUDE.md in either profile loads for that account only, so rules in it
+    # silently skip the other one. Fold it into configs/claude/AGENTS.md.
+    for f in "$W/CLAUDE.md" "$P/CLAUDE.md"; do
+      [ -e "$f" ] && echo "claude: $f exists and loads for one profile only; move its rules into configs/claude/AGENTS.md" >&2
+    done
+    true
   '';
 }
