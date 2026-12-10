@@ -138,12 +138,25 @@ into `~/.claude/skills`. That tree is outside this repo, and home-manager
 deliberately does not manage those paths: two owners for one path made
 `checkLinkTargets` abort the entire activation.
 
-Reinstall them with the `find-skills` skill, or copy `~/.agents` across from a
-working machine.
+Reinstall them with `just restore-skills`, which reads their sources from
+`configs/claude/skill-sources.json`. Refresh that file after installing or
+removing one:
+
+```sh
+jq '{version, skills: (.skills|map_values({source, sourceUrl, skillPath}))}' \
+  ~/.agents/.skill-lock.json > configs/claude/skill-sources.json
+```
 
 Currently installer-owned: `find-skills`, `lavish`, `learn-profile`,
-`learn-verify`, `learn-visual`, `marimo-pair`, `probe`, `skill-creator`,
-`teach`.
+`learn-verify`, `learn-visual`, `marimo-pair`, `probe`, `retro-marimo-pair`,
+`skill-creator`, `teach`.
+
+### Herdr plugins
+
+`herdr plugin install` clones and builds each plugin under
+`~/.config/herdr/plugins/`, so nix cannot own them. `just restore-herdr-plugins`
+reinstalls herdr-navigator and herdr-pluck at their pinned refs. `just restore`
+runs both restore recipes.
 
 ### opencode plugin dependencies
 
