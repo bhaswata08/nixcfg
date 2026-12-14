@@ -3,10 +3,11 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -19,6 +20,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use serde::Deserialize;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 // Tokyo Night palette (fixed 24-bit truecolor to avoid wallust ANSI remapping)
 const ACCENT: Color = Color::Rgb(125, 207, 255); // #7dcfff
@@ -32,6 +34,7 @@ const SPECIAL: Color = Color::Rgb(187, 154, 247); // #bb9af7
 const ROW_SEL_BG: Color = Color::Rgb(47, 53, 73); // #2f3549
 
 pub const MAX_STATE_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
+pub const ACTION_ERROR_TTL: Duration = Duration::from_secs(8);
 
 /// Width of the DIRECTORY column. Wide enough for the common
 /// `~/<area>/<group>/<repo>` shape; anything longer is truncated from the left
@@ -98,19 +101,37 @@ fn has_workspace_state(dir: &Path) -> bool {
     }
 }
 
-/// First candidate that actually holds job state, or the /tmp fallback so the
-/// error path still names a concrete directory.
-pub fn resolve_companion_state_dir() -> PathBuf {
-    let candidates = companion_state_candidates();
-    for dir in &candidates {
+pub fn resolve_companion_state_dir_with(
+    opencode_companion_data: Option<&str>,
+    candidates: &[PathBuf],
+) -> PathBuf {
+    // Match the companion's `if (process.env.OPENCODE_COMPANION_DATA)` check:
+    // an explicit override always wins even if its state directory is still empty.
+    if let Some(val) = opencode_companion_data.map(str::trim).filter(|v| !v.is_empty()) {
+        return expand_tilde(val).join("state");
+    }
+    for dir in candidates {
         if has_workspace_state(dir) {
             return dir.clone();
         }
     }
     candidates
-        .into_iter()
         .last()
+        .cloned()
         .unwrap_or_else(|| PathBuf::from(COMPANION_DIR))
+}
+
+/// First candidate that actually holds job state, or the /tmp fallback so the
+/// error path still names a concrete directory.
+pub fn resolve_companion_state_dir() -> PathBuf {
+    if let Ok(val) = std::env::var("OPENCODE_COMPANION_DATA") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed).join("state");
+        }
+    }
+    let candidates = companion_state_candidates();
+    resolve_companion_state_dir_with(None, &candidates)
 }
 
 fn resolve_companion_path() -> Result<PathBuf, String> {
@@ -177,11 +198,13 @@ pub struct RawJob {
     #[serde(default)]
     pub elapsed: Option<String>,
     #[serde(default)]
-    pub elapsed_ms: Option<u64>,
+    pub elapsed_ms: Option<i64>,
     #[serde(default)]
     pub request: Option<RawJobRequest>,
     #[serde(default)]
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub agent_output: Option<String>,
     #[serde(default)]
     pub log_file: Option<String>,
 }
@@ -227,27 +250,31 @@ pub enum InputMode {
     Filter,
     ConfirmCancel {
         job_id: String,
-        /// Workspace to pass to the companion, when the job belongs to one other
-        /// than the current root. None means the job is in the current root and
-        /// the companion resolves it from the working directory as before.
+        /// Workspace to pass to the companion when known, including root and
+        /// nested worktree jobs in single-workspace mode.
         workspace: Option<String>,
     },
-    ConfirmClear { count: usize },
+    ConfirmClear {
+        count: usize,
+        targets: Vec<String>,
+        dry_run_errors: Vec<String>,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatusCategory {
     Active,
     Completed,
     Failed,
     Cancelled,
+    #[default]
     Unknown,
 }
 
 impl StatusCategory {
     pub fn from_status(status: &str) -> Self {
         match status.trim().to_lowercase().as_str() {
-            "queued" | "starting" | "investigating" | "running" | "finalizing" => {
+            "pending" | "queued" | "starting" | "investigating" | "running" | "finalizing" => {
                 StatusCategory::Active
             }
             "completed" => StatusCategory::Completed,
@@ -268,7 +295,7 @@ impl StatusCategory {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct JobItem {
     pub id: String,
     pub status: String,
@@ -280,6 +307,8 @@ pub struct JobItem {
     pub request_full: String,
     pub updated_at: Option<String>,
     pub created_at: Option<String>,
+    pub error_message: Option<String>,
+    pub agent_output: Option<String>,
     pub log_file: Option<String>,
 }
 
@@ -343,6 +372,8 @@ impl JobItem {
             request_full,
             updated_at: raw.updated_at,
             created_at: raw.created_at,
+            error_message: raw.error_message,
+            agent_output: raw.agent_output,
             log_file: raw.log_file,
         }
     }
@@ -545,7 +576,7 @@ pub fn now_ms() -> u64 {
 /// between refreshes.
 pub fn derive_elapsed(
     explicit: Option<&str>,
-    explicit_ms: Option<u64>,
+    explicit_ms: Option<i64>,
     created_at: Option<&str>,
     completed_at: Option<&str>,
     is_active: bool,
@@ -555,7 +586,7 @@ pub fn derive_elapsed(
         return e.to_string();
     }
     if let Some(ms) = explicit_ms {
-        return format_duration_ms(ms);
+        return format_duration_ms(ms.max(0) as u64);
     }
 
     let start = match created_at.and_then(parse_rfc3339_ms) {
@@ -679,50 +710,58 @@ pub fn extract_timestamp(line: &str) -> (Option<String>, &str) {
 pub fn parse_trace_line(raw: &str) -> TraceLine {
     let (timestamp, body) = extract_timestamp(raw);
 
-    // 1. Tool lines
+    // 1. Tool lines (matches companion progress.mjs formats):
+    //    tool: <name> (<detail>)
+    //    tool: <name> completed [(<detail>|<dur>)]
+    //    tool: <name> failed[: <detail>]
+    //    tool: <name>
     if let Some(tool_rest) = body.strip_prefix("tool:") {
         let tool_rest = tool_rest.trim();
+        if !tool_rest.is_empty() {
+            let name_end = tool_rest
+                .find(|c: char| c.is_whitespace() || c == '(')
+                .unwrap_or(tool_rest.len());
+            let name = &tool_rest[..name_end];
+            let after_name = tool_rest[name_end..].trim_start();
 
-        // tool: NAME completed (DUR) or tool: NAME completed
-        if let Some(comp_idx) = tool_rest.find(" completed") {
-            let name = tool_rest[..comp_idx].trim().to_string();
-            let after = tool_rest[comp_idx + " completed".len()..].trim();
-            let duration = if after.starts_with('(') && after.ends_with(')') {
-                Some(after[1..after.len() - 1].trim().to_string())
-            } else if !after.is_empty() {
-                Some(after.to_string())
-            } else {
-                None
-            };
-            return TraceLine::ToolDone {
-                timestamp,
-                name,
-                duration,
-            };
-        }
+            if let Some(comp_rest) = after_name.strip_prefix("completed") {
+                if comp_rest.is_empty()
+                    || comp_rest.starts_with(char::is_whitespace)
+                    || comp_rest.starts_with('(')
+                {
+                    let after = comp_rest.trim();
+                    let duration = if after.starts_with('(') && after.ends_with(')') {
+                        Some(after[1..after.len() - 1].trim().to_string())
+                    } else if !after.is_empty() {
+                        Some(after.to_string())
+                    } else {
+                        None
+                    };
+                    return TraceLine::ToolDone {
+                        timestamp,
+                        name: name.to_string(),
+                        duration,
+                    };
+                }
+            }
 
-        // tool: NAME (ARGS)
-        if let Some(paren_start) = tool_rest.find('(') {
-            let name = tool_rest[..paren_start].trim().to_string();
-            let raw_args = tool_rest[paren_start + 1..].trim();
-            let args = if let Some(stripped) = raw_args.strip_suffix(')') {
-                stripped.to_string()
-            } else {
-                raw_args.to_string()
-            };
-            return TraceLine::ToolCall {
-                timestamp,
-                name,
-                args,
-            };
-        }
+            if let Some(paren_rest) = after_name.strip_prefix('(') {
+                let raw_args = paren_rest.trim();
+                let args = raw_args.strip_suffix(')').unwrap_or(raw_args).to_string();
+                return TraceLine::ToolCall {
+                    timestamp,
+                    name: name.to_string(),
+                    args,
+                };
+            }
 
-        if !tool_rest.contains("failed:") && !tool_rest.is_empty() {
-            return TraceLine::ToolCall {
-                timestamp,
-                name: tool_rest.to_string(),
-                args: String::new(),
-            };
+            if after_name.is_empty() {
+                return TraceLine::ToolCall {
+                    timestamp,
+                    name: name.to_string(),
+                    args: String::new(),
+                };
+            }
         }
     }
 
@@ -809,7 +848,11 @@ pub fn render_trace_entry(entry: &ProcessedTraceEntry, pane_width: u16) -> Line<
         ));
     }
 
-    let ts_len = entry.line.timestamp().map(|t| t.len() + 1).unwrap_or(0);
+    let ts_len = entry
+        .line
+        .timestamp()
+        .map(|t| t.chars().count() + 1)
+        .unwrap_or(0);
 
     match &entry.line {
         TraceLine::ToolCall { name, args, .. } => {
@@ -819,10 +862,10 @@ pub fn render_trace_entry(entry: &ProcessedTraceEntry, pane_width: u16) -> Line<
                 format!("({args})")
             };
 
-            let prefix_len = ts_len + name.len() + 1 + suffix.len();
+            let prefix_len = ts_len + name.chars().count() + 1 + suffix.chars().count();
             let width = pane_width as usize;
 
-            let final_args = if width > 0 && prefix_len + args_display.len() > width {
+            let final_args = if width > 0 && prefix_len + args_display.chars().count() > width {
                 let available = width.saturating_sub(prefix_len);
                 if available >= 1 {
                     let mut truncated: String = args_display
@@ -895,6 +938,29 @@ pub fn clamp_scroll(scroll: usize, total_lines: usize, visible_lines: usize) -> 
     scroll.min(max_scroll)
 }
 
+fn push_wrapped_word(
+    word: &str,
+    max_width: usize,
+    result: &mut Vec<String>,
+    cur: &mut String,
+    cur_chars: &mut usize,
+) {
+    let mut rem = word;
+    let mut rem_chars = rem.chars().count();
+    while rem_chars > max_width {
+        let split_byte = rem
+            .char_indices()
+            .nth(max_width)
+            .map(|(idx, _)| idx)
+            .unwrap_or(rem.len());
+        result.push(rem[..split_byte].to_string());
+        rem = &rem[split_byte..];
+        rem_chars -= max_width;
+    }
+    cur.push_str(rem);
+    *cur_chars = rem_chars;
+}
+
 pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {
         return text.lines().map(|s| s.to_string()).collect();
@@ -906,39 +972,25 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
             result.push(String::new());
             continue;
         }
-        if trimmed.len() <= max_width {
+        if trimmed.chars().count() <= max_width {
             result.push(trimmed.to_string());
             continue;
         }
         let mut cur = String::new();
+        let mut cur_chars = 0;
         for word in trimmed.split_whitespace() {
+            let word_chars = word.chars().count();
             if cur.is_empty() {
-                if word.len() > max_width {
-                    let mut rem = word;
-                    while rem.len() > max_width {
-                        result.push(rem[..max_width].to_string());
-                        rem = &rem[max_width..];
-                    }
-                    cur.push_str(rem);
-                } else {
-                    cur.push_str(word);
-                }
-            } else if cur.len() + 1 + word.len() <= max_width {
+                push_wrapped_word(word, max_width, &mut result, &mut cur, &mut cur_chars);
+            } else if cur_chars + 1 + word_chars <= max_width {
                 cur.push(' ');
                 cur.push_str(word);
+                cur_chars += 1 + word_chars;
             } else {
                 result.push(cur);
                 cur = String::new();
-                if word.len() > max_width {
-                    let mut rem = word;
-                    while rem.len() > max_width {
-                        result.push(rem[..max_width].to_string());
-                        rem = &rem[max_width..];
-                    }
-                    cur.push_str(rem);
-                } else {
-                    cur.push_str(word);
-                }
+                cur_chars = 0;
+                push_wrapped_word(word, max_width, &mut result, &mut cur, &mut cur_chars);
             }
         }
         if !cur.is_empty() {
@@ -1024,23 +1076,48 @@ const MAX_LOG_READ_BYTES: u64 = 256 * 1024; // 256 KB
 const MAX_LOG_LINES: usize = 800;
 
 fn read_log_tail(path: &Path) -> io::Result<Vec<String>> {
+    read_log_tail_with_limits(path, MAX_LOG_READ_BYTES, MAX_LOG_LINES)
+}
+
+fn read_log_tail_with_limits(
+    path: &Path,
+    max_read_bytes: u64,
+    max_lines: usize,
+) -> io::Result<Vec<String>> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
     let file_len = metadata.len();
-    let seek_pos = file_len.saturating_sub(MAX_LOG_READ_BYTES);
+    let seek_pos = file_len.saturating_sub(max_read_bytes);
 
-    file.seek(SeekFrom::Start(seek_pos))?;
-    let mut buffer = Vec::with_capacity((file_len - seek_pos) as usize);
-    file.read_to_end(&mut buffer)?;
+    let mut buffer = Vec::with_capacity((file_len - seek_pos + u64::from(seek_pos > 0)) as usize);
+    let prev_byte = if seek_pos > 0 {
+        // Read the byte immediately preceding `seek_pos` so we drop the first
+        // line only when `seek_pos` actually landed in the middle of a line.
+        file.seek(SeekFrom::Start(seek_pos - 1))?;
+        file.read_to_end(&mut buffer)?;
+        buffer.first().copied()
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut buffer)?;
+        None
+    };
 
-    let content = String::from_utf8_lossy(&buffer);
+    let tail = if seek_pos > 0 && !buffer.is_empty() {
+        &buffer[1..]
+    } else {
+        &buffer[..]
+    };
+
+    let content = String::from_utf8_lossy(tail);
     let mut raw_lines: Vec<&str> = content.lines().collect();
 
-    if seek_pos > 0 && !buffer.starts_with(b"\n") && !raw_lines.is_empty() {
-        raw_lines.remove(0);
+    if let Some(prev) = prev_byte {
+        if prev != b'\n' && !raw_lines.is_empty() {
+            raw_lines.remove(0);
+        }
     }
 
-    Ok(bound_lines(&raw_lines, MAX_LOG_LINES))
+    Ok(bound_lines(&raw_lines, max_lines))
 }
 
 fn detail_header_sep(inner_width: u16, label: &str) -> Line<'static> {
@@ -1117,6 +1194,28 @@ fn load_detail_lines(job: &JobItem, inner_width: u16, wrap: bool) -> Vec<Line<'s
         }
     }
 
+    if job.status_category == StatusCategory::Failed
+        || job
+            .error_message
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        lines.push(detail_header_sep(inner_width, " Error "));
+        let err_msg = job
+            .error_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown error");
+        for wrap_line in wrap_text(err_msg, inner_width as usize) {
+            lines.push(Line::from(Span::styled(
+                wrap_line,
+                Style::default().fg(ERROR),
+            )));
+        }
+    }
+
+    let mut showed_result = false;
     if let Some(ref log_path) = log_path_buf {
         // The companion's jobDataPath is jobLogPath with .json, which is why swapping the extension is safe.
         let result_path = result_path_from_log_path(log_path);
@@ -1130,8 +1229,27 @@ fn load_detail_lines(job: &JobItem, inner_width: u16, wrap: bool) -> Vec<Line<'s
                         for wrap_line in wrapped {
                             lines.push(Line::from(Span::raw(wrap_line)));
                         }
+                        showed_result = true;
                     }
                 }
+            }
+        }
+    }
+
+    if !showed_result {
+        if let Some(output) = job
+            .agent_output
+            .as_deref()
+            .filter(|o| !o.trim().is_empty())
+        {
+            let label = if job.status_category == StatusCategory::Failed {
+                " Agent Output (saved before failure) "
+            } else {
+                " Agent Output "
+            };
+            lines.push(detail_header_sep(inner_width, label));
+            for wrap_line in wrap_text(output, inner_width as usize) {
+                lines.push(Line::from(Span::raw(wrap_line)));
             }
         }
     }
@@ -1159,13 +1277,54 @@ pub enum FocusedPane {
     Detail,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub mtime: Option<SystemTime>,
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|m| FileStamp {
+        len: m.len(),
+        mtime: m.modified().ok(),
+    })
+}
+
 pub struct DetailCache {
     pub job_id: String,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub agent_output: Option<String>,
     pub wrap: bool,
-    pub log_len: u64,
-    pub result_len: Option<u64>,
+    pub log_stamp: Option<FileStamp>,
+    pub result_stamp: Option<FileStamp>,
     pub width: u16,
     pub lines: Vec<Line<'static>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    AllWorkspaces,
+    SingleWorkspace,
+}
+
+pub enum RefreshPayload {
+    AllWorkspaces {
+        jobs: Vec<JobItem>,
+        workspaces: HashMap<String, WorkspaceInfo>,
+    },
+    SingleWorkspace {
+        workspace_root: Option<String>,
+        all_jobs: Vec<JobItem>,
+        loaded_jobs: Vec<JobItem>,
+        loaded_ws: HashMap<String, WorkspaceInfo>,
+    },
+}
+
+pub struct RefreshResponse {
+    pub generation: u64,
+    pub mode: RefreshMode,
+    pub outcome: Result<RefreshPayload, String>,
 }
 
 pub struct App {
@@ -1177,6 +1336,8 @@ pub struct App {
     pub table_state: TableState,
     pub should_quit: bool,
     pub last_error: Option<String>,
+    pub has_refresh_error: bool,
+    pub preserve_error_on_next_refresh: bool,
     pub visible_rows: usize,
 
     pub focused_pane: FocusedPane,
@@ -1206,6 +1367,8 @@ impl Default for App {
             table_state: TableState::default(),
             should_quit: false,
             last_error: None,
+            has_refresh_error: false,
+            preserve_error_on_next_refresh: false,
             visible_rows: 10,
             focused_pane: FocusedPane::Table,
             detail_scroll: 0,
@@ -1225,11 +1388,6 @@ impl Default for App {
 }
 
 /// Build the companion argument list for cancelling one job.
-///
-/// `--workspace` is passed only when the job lives outside the current root:
-/// the companion otherwise resolves the workspace from its working directory,
-/// which is the right answer for a job in the current repository and the wrong
-/// one for every job listed in the all-workspaces view.
 fn cancel_command_args(job_id: &str, workspace: Option<&str>) -> Vec<String> {
     let mut args = vec!["cancel".to_string()];
     if let Some(ws) = workspace {
@@ -1240,14 +1398,87 @@ fn cancel_command_args(job_id: &str, workspace: Option<&str>) -> Vec<String> {
     args
 }
 
+pub fn fetch_refresh_payload(
+    companion_path: &Path,
+    mode: RefreshMode,
+) -> Result<RefreshPayload, String> {
+    match mode {
+        RefreshMode::AllWorkspaces => {
+            let (jobs, workspaces) =
+                load_all_workspace_jobs_from_dir(&resolve_companion_state_dir())
+                    .map_err(|err| format!("failed to load workspaces: {err}"))?;
+            Ok(RefreshPayload::AllWorkspaces { jobs, workspaces })
+        }
+        RefreshMode::SingleWorkspace => {
+            let data = fetch_status(companion_path)?;
+
+            let mut running: Vec<JobItem> =
+                data.running.into_iter().map(JobItem::from_raw).collect();
+            sort_jobs_newest_first(&mut running);
+
+            let mut recent_raw = Vec::new();
+            if let Some(lf) = data.latest_finished {
+                recent_raw.push(lf);
+            }
+            recent_raw.extend(data.recent);
+
+            let mut recent: Vec<JobItem> = Vec::new();
+            for r in recent_raw {
+                if !running.iter().any(|j| j.id == r.id) && !recent.iter().any(|j| j.id == r.id) {
+                    recent.push(JobItem::from_raw(r));
+                }
+            }
+            sort_jobs_newest_first(&mut recent);
+
+            let mut all_jobs = running;
+            all_jobs.extend(recent);
+
+            let (loaded_jobs, loaded_ws) =
+                load_all_workspace_jobs_from_dir(&resolve_companion_state_dir())
+                    .unwrap_or_else(|_| (Vec::new(), HashMap::new()));
+
+            Ok(RefreshPayload::SingleWorkspace {
+                workspace_root: data.workspace_root,
+                all_jobs,
+                loaded_jobs,
+                loaded_ws,
+            })
+        }
+    }
+}
+
 impl App {
     pub fn new(companion_path: PathBuf) -> Self {
-        let mut app = Self {
+        Self {
             companion_path,
             ..Default::default()
-        };
-        app.refresh();
-        app
+        }
+    }
+
+    pub fn refresh_mode(&self) -> RefreshMode {
+        if self.all_workspaces {
+            RefreshMode::AllWorkspaces
+        } else {
+            RefreshMode::SingleWorkspace
+        }
+    }
+
+    pub fn clear_job_list(&mut self) {
+        self.all_jobs.clear();
+        self.jobs.clear();
+        self.job_workspaces.clear();
+        self.running_count = 0;
+        self.recent_count = 0;
+        self.table_state.select(None);
+        self.detail_cache = None;
+        self.detail_total_lines = 0;
+        self.detail_scroll = 0;
+        self.last_selected_job_id = None;
+    }
+
+    pub fn toggle_all_workspaces(&mut self) {
+        self.all_workspaces = !self.all_workspaces;
+        self.clear_job_list();
     }
 
     pub fn selected_job(&self) -> Option<&JobItem> {
@@ -1354,72 +1585,57 @@ impl App {
         self.check_selection_changed();
     }
 
-    pub fn refresh(&mut self) {
-        if self.all_workspaces {
-            match load_all_workspace_jobs_from_dir(&resolve_companion_state_dir()) {
-                Ok((loaded_jobs, loaded_ws)) => {
-                    self.job_workspaces = loaded_ws;
-                    self.running_count = loaded_jobs
-                        .iter()
-                        .filter(|j| j.status_category == StatusCategory::Active)
-                        .count();
-                    self.recent_count = loaded_jobs.len().saturating_sub(self.running_count);
-                    self.all_jobs = loaded_jobs;
+    pub fn apply_refresh_outcome(&mut self, outcome: Result<RefreshPayload, String>) {
+        match outcome {
+            Ok(RefreshPayload::AllWorkspaces { jobs, workspaces }) => {
+                self.job_workspaces = workspaces;
+                self.running_count = jobs
+                    .iter()
+                    .filter(|j| j.status_category == StatusCategory::Active)
+                    .count();
+                self.recent_count = jobs.len().saturating_sub(self.running_count);
+                self.all_jobs = jobs;
+                self.has_refresh_error = false;
+                if self.preserve_error_on_next_refresh {
+                    self.preserve_error_on_next_refresh = false;
+                } else {
                     self.last_error = None;
-                    self.apply_filter();
                 }
-                Err(err) => {
-                    self.last_error = Some(format!("failed to load workspaces: {err}"));
-                }
+                self.apply_filter();
             }
-        } else {
-            match fetch_status(&self.companion_path) {
-                Ok(data) => {
-                    if let Some(ws) = data.workspace_root {
-                        self.workspace_root = ws;
-                    }
-
-                    let mut running: Vec<JobItem> =
-                        data.running.into_iter().map(JobItem::from_raw).collect();
-                    sort_jobs_newest_first(&mut running);
-
-                    let mut recent_raw = Vec::new();
-                    if let Some(lf) = data.latest_finished {
-                        recent_raw.push(lf);
-                    }
-                    recent_raw.extend(data.recent);
-
-                    let mut recent: Vec<JobItem> = Vec::new();
-                    for r in recent_raw {
-                        if !running.iter().any(|j| j.id == r.id)
-                            && !recent.iter().any(|j| j.id == r.id)
-                        {
-                            recent.push(JobItem::from_raw(r));
-                        }
-                    }
-                    sort_jobs_newest_first(&mut recent);
-
-                    let mut combined = running;
-                    combined.extend(recent);
-                    self.all_jobs = combined;
-                    self.job_workspaces.clear();
-
-                    if let Ok((loaded_jobs, loaded_ws)) =
-                        load_all_workspace_jobs_from_dir(&resolve_companion_state_dir())
-                    {
-                        self.merge_descendant_jobs(loaded_jobs, &loaded_ws);
-                    } else {
-                        self.merge_descendant_jobs(Vec::new(), &HashMap::new());
-                    }
-
+            Ok(RefreshPayload::SingleWorkspace {
+                workspace_root,
+                all_jobs,
+                loaded_jobs,
+                loaded_ws,
+            }) => {
+                if let Some(ws) = workspace_root {
+                    self.workspace_root = ws;
+                }
+                self.all_jobs = all_jobs;
+                self.job_workspaces.clear();
+                self.merge_descendant_jobs(loaded_jobs, &loaded_ws);
+                self.has_refresh_error = false;
+                if self.preserve_error_on_next_refresh {
+                    self.preserve_error_on_next_refresh = false;
+                } else {
                     self.last_error = None;
-                    self.apply_filter();
                 }
-                Err(err) => {
-                    self.last_error = Some(err);
-                }
+                self.apply_filter();
+            }
+            Err(err) => {
+                self.clear_job_list();
+                self.last_error = Some(err);
+                self.has_refresh_error = true;
+                self.preserve_error_on_next_refresh = false;
             }
         }
+    }
+
+    pub fn refresh(&mut self) {
+        let mode = self.refresh_mode();
+        let outcome = fetch_refresh_payload(&self.companion_path, mode);
+        self.apply_refresh_outcome(outcome);
     }
 
     pub fn merge_descendant_jobs(
@@ -1427,18 +1643,27 @@ impl App {
         loaded_jobs: Vec<JobItem>,
         loaded_ws: &HashMap<String, WorkspaceInfo>,
     ) {
-        // Base workspace info for jobs already present from single-workspace fetch
+        // Base workspace info for jobs already present from single-workspace fetch.
+        // Keep the known workspace_root path if the disk state.json is a legacy
+        // record lacking `workspacePath` (so loaded_ws has path: None).
         for job in &self.all_jobs {
-            if let Some(info) = loaded_ws.get(&job.id) {
-                self.job_workspaces.insert(job.id.clone(), info.clone());
-            } else if !self.workspace_root.is_empty() {
-                self.job_workspaces.insert(
-                    job.id.clone(),
-                    WorkspaceInfo {
-                        label: format_workspace_label(Some(&self.workspace_root), ""),
-                        path: Some(self.workspace_root.clone()),
-                    },
-                );
+            match loaded_ws.get(&job.id) {
+                Some(info) if info.path.is_some() => {
+                    self.job_workspaces.insert(job.id.clone(), info.clone());
+                }
+                Some(info) if self.workspace_root.is_empty() => {
+                    self.job_workspaces.insert(job.id.clone(), info.clone());
+                }
+                _ if !self.workspace_root.is_empty() => {
+                    self.job_workspaces.insert(
+                        job.id.clone(),
+                        WorkspaceInfo {
+                            label: format_workspace_label(Some(&self.workspace_root), ""),
+                            path: Some(self.workspace_root.clone()),
+                        },
+                    );
+                }
+                _ => {}
             }
         }
 
@@ -1516,32 +1741,52 @@ impl App {
 
         if job.status_category != StatusCategory::Active {
             self.last_error = Some(format!("Job {} is not active ({})", job.id, job.status));
+            self.has_refresh_error = false;
             return;
         }
 
-        // In the all-workspaces view the selected job usually belongs to some
-        // other repository. The companion resolves the workspace from its
-        // working directory, so cancelling such a job used to be refused
-        // outright; instead, name the job workspace on the command line.
-        let mut workspace = None;
-        if self.all_workspaces {
-            if let Some(info) = self.job_workspaces.get(&job.id) {
-                match &info.path {
-                    Some(p) if p != &self.workspace_root => workspace = Some(p.clone()),
-                    Some(_) => {}
-                    None => {
-                        // No recorded path, so there is nothing to point the
-                        // companion at. Refusing beats cancelling whichever job
-                        // the current directory happens to match.
-                        self.last_error = Some(format!(
-                            "Cannot cancel: no workspace path recorded for this job ({})",
-                            info.label
-                        ));
-                        return;
-                    }
+        // Companion's resolveCancelableJob only matches jobs with status === "running".
+        if !job.status.trim().eq_ignore_ascii_case("running") {
+            self.last_error = Some(format!(
+                "Cannot cancel job {} in '{}' status (companion only cancels 'running' jobs)",
+                job.id, job.status
+            ));
+            self.has_refresh_error = false;
+            return;
+        }
+
+        // Pass `--workspace <path>` whenever the job's workspace path is known
+        // (both in all-workspaces mode and for worktree jobs merged into the
+        // single-workspace view).
+        let workspace = match self.job_workspaces.get(&job.id) {
+            Some(info) => match &info.path {
+                Some(p) => Some(p.clone()),
+                None if !self.all_workspaces
+                    && !self.workspace_root.is_empty()
+                    && self.workspace_root != "." =>
+                {
+                    Some(self.workspace_root.clone())
+                }
+                None => {
+                    self.last_error = Some(format!(
+                        "Cannot cancel: no workspace path recorded for this job ({})",
+                        info.label
+                    ));
+                    self.has_refresh_error = false;
+                    return;
+                }
+            },
+            None => {
+                if !self.all_workspaces
+                    && !self.workspace_root.is_empty()
+                    && self.workspace_root != "."
+                {
+                    Some(self.workspace_root.clone())
+                } else {
+                    None
                 }
             }
-        }
+        };
 
         self.input_mode = InputMode::ConfirmCancel {
             job_id: job.id,
@@ -1549,7 +1794,7 @@ impl App {
         };
     }
 
-    pub fn execute_cancel(&mut self, job_id: &str, workspace: Option<&str>) {
+    pub fn execute_cancel_no_refresh(&mut self, job_id: &str, workspace: Option<&str>) {
         let output = Command::new("node")
             .arg(&self.companion_path)
             .args(cancel_command_args(job_id, workspace))
@@ -1559,14 +1804,24 @@ impl App {
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     self.last_error = Some(format!("cancel failed: {}", stderr.trim()));
+                    self.has_refresh_error = false;
+                    self.preserve_error_on_next_refresh = true;
                 } else {
                     self.last_error = None;
+                    self.has_refresh_error = false;
+                    self.preserve_error_on_next_refresh = false;
                 }
             }
             Err(e) => {
                 self.last_error = Some(format!("failed to execute node: {e}"));
+                self.has_refresh_error = false;
+                self.preserve_error_on_next_refresh = true;
             }
         }
+    }
+
+    pub fn execute_cancel(&mut self, job_id: &str, workspace: Option<&str>) {
+        self.execute_cancel_no_refresh(job_id, workspace);
         self.refresh();
     }
 
@@ -1594,45 +1849,14 @@ impl App {
         (target_paths, skipped_workspaces)
     }
 
+    /// Clear targets every workspace the job list shows, in both views. The
+    /// single-workspace view merges in jobs from worktrees nested under the
+    /// root, and a bare `clear` would only reach the workspace the companion
+    /// resolves from our working directory, leaving those jobs behind.
     pub fn request_clear(&mut self) {
-        if !self.all_workspaces {
-            let output = Command::new("node")
-                .arg(&self.companion_path)
-                .arg("clear")
-                .arg("--dry-run")
-                .arg("--json")
-                .output();
-
-            let output = match output {
-                Ok(o) => o,
-                Err(e) => {
-                    self.last_error = Some(format!("failed to execute node: {e}"));
-                    return;
-                }
-            };
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                self.last_error = Some(format!("clear dry-run failed: {}", stderr.trim()));
-                return;
-            }
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            match serde_json::from_str::<ClearResult>(&stdout) {
-                Ok(res) => {
-                    self.input_mode = InputMode::ConfirmClear {
-                        count: res.cleared.len(),
-                    };
-                }
-                Err(e) => {
-                    self.last_error = Some(format!("invalid clear json: {e}"));
-                }
-            }
-            return;
-        }
-
         let (target_paths, skipped_workspaces) = self.collect_workspace_targets();
         let mut total_cleared = 0;
+        let mut succeeded_targets = Vec::new();
         let mut errors = Vec::new();
 
         if !skipped_workspaces.is_empty() {
@@ -1665,6 +1889,9 @@ impl App {
                         match serde_json::from_str::<ClearResult>(&stdout) {
                             Ok(res) => {
                                 total_cleared += res.cleared.len();
+                                if !res.cleared.is_empty() {
+                                    succeeded_targets.push(path);
+                                }
                             }
                             Err(e) => {
                                 errors.push(format!("invalid clear json for {path}: {e}"));
@@ -1678,10 +1905,12 @@ impl App {
             }
         }
 
-        if errors.is_empty() {
-            self.last_error = None;
-        } else {
+        if !errors.is_empty() {
             self.last_error = Some(errors.join("; "));
+            self.has_refresh_error = false;
+            self.preserve_error_on_next_refresh = false;
+        } else if !self.has_refresh_error {
+            self.last_error = None;
         }
 
         if total_cleared == 0 && !errors.is_empty() {
@@ -1690,50 +1919,19 @@ impl App {
 
         self.input_mode = InputMode::ConfirmClear {
             count: total_cleared,
+            targets: succeeded_targets,
         };
     }
 
-    pub fn execute_clear(&mut self) {
-        if !self.all_workspaces {
-            let output = Command::new("node")
-                .arg(&self.companion_path)
-                .arg("clear")
-                .arg("--json")
-                .output();
-
-            match output {
-                Ok(out) => {
-                    if !out.status.success() {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        self.last_error = Some(format!("clear failed: {}", stderr.trim()));
-                    } else {
-                        self.last_error = None;
-                    }
-                }
-                Err(e) => {
-                    self.last_error = Some(format!("failed to execute node: {e}"));
-                }
-            }
-            self.refresh();
-            return;
-        }
-
-        let (target_paths, skipped_workspaces) = self.collect_workspace_targets();
+    pub fn execute_clear_no_refresh(&mut self, targets: &[String]) {
         let mut errors = Vec::new();
 
-        if !skipped_workspaces.is_empty() {
-            errors.push(format!(
-                "skipped workspace(s) without path (cannot be targeted): {}",
-                skipped_workspaces.join(", ")
-            ));
-        }
-
-        for path in target_paths {
+        for path in targets {
             let output = Command::new("node")
                 .arg(&self.companion_path)
                 .arg("clear")
                 .arg("--workspace")
-                .arg(&path)
+                .arg(path)
                 .arg("--json")
                 .output();
 
@@ -1750,11 +1948,19 @@ impl App {
             }
         }
 
-        self.refresh();
-
         if !errors.is_empty() {
             self.last_error = Some(errors.join("; "));
+            self.has_refresh_error = false;
+            self.preserve_error_on_next_refresh = true;
+        } else if !self.has_refresh_error {
+            self.last_error = None;
+            self.preserve_error_on_next_refresh = false;
         }
+    }
+
+    pub fn execute_clear(&mut self, targets: &[String]) {
+        self.execute_clear_no_refresh(targets);
+        self.refresh();
     }
 
     pub fn move_down(&mut self, amount: usize) {
@@ -2102,53 +2308,44 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
         let inner_height = d_area.height.saturating_sub(2);
         app.detail_visible_lines = inner_height as usize;
 
-        let (job_id, _log_path, log_len, result_len) = if let Some(job) = app.selected_job() {
+        let (job_id, log_stamp, result_stamp, need_reload) = if let Some(job) = app.selected_job()
+        {
             let p = job.log_file.as_ref().map(PathBuf::from);
-            let l_len = p
-                .as_ref()
-                .and_then(|lp| std::fs::metadata(lp).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let r_len = p.as_ref().and_then(|lp| {
-                let rp = result_path_from_log_path(lp);
-                std::fs::metadata(rp).ok().map(|m| m.len())
-            });
-            (Some(job.id.clone()), p, l_len, r_len)
-        } else {
-            (None, None, 0, None)
-        };
-
-        let need_reload = match &app.detail_cache {
-            Some(cache) => match &job_id {
-                Some(id) => {
-                    cache.job_id != *id
-                        || cache.log_len != log_len
-                        || cache.result_len != result_len
+            let l_stamp = p.as_deref().and_then(read_file_stamp);
+            let r_stamp = p
+                .as_deref()
+                .map(result_path_from_log_path)
+                .and_then(|rp| read_file_stamp(&rp));
+            let reload = match &app.detail_cache {
+                Some(cache) => {
+                    cache.job_id != job.id
+                        || cache.status != job.status
+                        || cache.error_message != job.error_message
+                        || cache.agent_output != job.agent_output
+                        || cache.log_stamp != l_stamp
+                        || cache.result_stamp != r_stamp
                         || cache.width != inner_width
                         || cache.wrap != app.detail_wrap
                 }
                 None => true,
-            },
-            None => true,
+            };
+            (Some(job.id.clone()), l_stamp, r_stamp, reload)
+        } else {
+            (None, None, None, app.detail_cache.is_some())
         };
 
         if need_reload {
             let wrap = app.detail_wrap;
-            let lines = if let Some(job) = app.selected_job() {
-                load_detail_lines(job, inner_width, wrap)
-            } else {
-                vec![Line::from(Span::styled(
-                    "No job selected.",
-                    Style::default().fg(DIM),
-                ))]
-            };
-
-            if let Some(id) = job_id {
+            if let (Some(id), Some(job)) = (job_id, app.selected_job()) {
+                let lines = load_detail_lines(job, inner_width, wrap);
                 app.detail_cache = Some(DetailCache {
                     job_id: id,
+                    status: job.status.clone(),
+                    error_message: job.error_message.clone(),
+                    agent_output: job.agent_output.clone(),
                     wrap,
-                    log_len,
-                    result_len,
+                    log_stamp,
+                    result_stamp,
                     width: inner_width,
                     lines,
                 });
@@ -2157,13 +2354,7 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
             }
         }
 
-        let detail_lines = app
-            .detail_cache
-            .as_ref()
-            .map(|c| c.lines.clone())
-            .unwrap_or_default();
-
-        app.detail_total_lines = detail_lines.len();
+        app.detail_total_lines = app.detail_cache.as_ref().map(|c| c.lines.len()).unwrap_or(0);
 
         if app.detail_auto_follow {
             app.detail_scroll = app.max_detail_scroll();
@@ -2174,6 +2365,16 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
                 app.detail_visible_lines,
             );
         }
+
+        let visible_lines = match &app.detail_cache {
+            Some(cache) => {
+                visible_detail_slice(&cache.lines, app.detail_scroll, app.detail_visible_lines)
+            }
+            None => vec![Line::from(Span::styled(
+                "No job selected.",
+                Style::default().fg(DIM),
+            ))],
+        };
 
         let detail_border_style = if app.focused_pane == FocusedPane::Detail {
             Style::default().fg(ACCENT)
@@ -2187,9 +2388,7 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
             .border_style(detail_border_style)
             .title(" Detail ");
 
-        let detail_paragraph = Paragraph::new(detail_lines)
-            .block(detail_block)
-            .scroll((app.detail_scroll as u16, 0));
+        let detail_paragraph = Paragraph::new(visible_lines).block(detail_block);
 
         frame.render_widget(detail_paragraph, d_area);
     }
@@ -2232,7 +2431,7 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
                 Paragraph::new(Line::from(prompt_spans)).style(Style::default().bg(BG_DARK));
             frame.render_widget(prompt_paragraph, footer_area);
         }
-        InputMode::ConfirmClear { count } => {
+        InputMode::ConfirmClear { count, .. } => {
             let prompt_spans = vec![
                 Span::styled(
                     format!(" Clear {count} finished job(s)? "),
@@ -2323,153 +2522,252 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
     }
 }
 
+pub fn visible_detail_slice<'a>(
+    lines: &'a [Line<'static>],
+    scroll: usize,
+    visible_height: usize,
+) -> Vec<Line<'a>> {
+    let start = scroll.min(lines.len());
+    let end = start.saturating_add(visible_height).min(lines.len());
+    lines[start..end]
+        .iter()
+        .map(|line| {
+            Line::from(
+                line.spans
+                    .iter()
+                    .map(|s| Span::styled(s.content.as_ref(), s.style))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    None,
+    Quit,
+    RefreshNow,
+}
+
+impl App {
+    fn cancel_filter(&mut self) {
+        self.filter_query.clear();
+        self.apply_filter();
+        self.input_mode = InputMode::Normal;
+    }
+
+    pub fn handle_key_event(&mut self, key: KeyEvent) -> KeyAction {
+        match self.input_mode {
+            InputMode::Filter => match key.code {
+                KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char('\r') => {
+                    self.input_mode = InputMode::Normal;
+                    self.focused_pane = FocusedPane::Table;
+                    KeyAction::None
+                }
+                KeyCode::Char('j') | KeyCode::Char('m')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.input_mode = InputMode::Normal;
+                    self.focused_pane = FocusedPane::Table;
+                    KeyAction::None
+                }
+                KeyCode::Esc => {
+                    self.cancel_filter();
+                    KeyAction::None
+                }
+                KeyCode::Char('[') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.cancel_filter();
+                    KeyAction::None
+                }
+                KeyCode::Backspace => {
+                    self.filter_query.pop();
+                    self.apply_filter();
+                    KeyAction::None
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.cancel_filter();
+                    KeyAction::None
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter_query.push(c);
+                    self.apply_filter();
+                    KeyAction::None
+                }
+                _ => KeyAction::None,
+            },
+            InputMode::ConfirmCancel {
+                ref job_id,
+                ref workspace,
+            } => {
+                let id = job_id.clone();
+                let ws = workspace.clone();
+                self.input_mode = InputMode::Normal;
+                if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
+                    self.execute_cancel_no_refresh(&id, ws.as_deref());
+                    KeyAction::RefreshNow
+                } else {
+                    KeyAction::None
+                }
+            }
+            InputMode::ConfirmClear { ref targets, .. } => {
+                let targets = targets.clone();
+                self.input_mode = InputMode::Normal;
+                if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
+                    self.execute_clear_no_refresh(&targets);
+                    KeyAction::RefreshNow
+                } else {
+                    KeyAction::None
+                }
+            }
+            InputMode::Normal => match key.code {
+                KeyCode::Char('q') => KeyAction::Quit,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyAction::Quit
+                }
+                KeyCode::Char('/') => {
+                    self.input_mode = InputMode::Filter;
+                    KeyAction::None
+                }
+                KeyCode::Char('c') => {
+                    self.request_cancel_selected();
+                    KeyAction::None
+                }
+                KeyCode::Char('X') => {
+                    self.request_clear();
+                    KeyAction::None
+                }
+                KeyCode::Char('a') => {
+                    self.toggle_all_workspaces();
+                    KeyAction::RefreshNow
+                }
+                KeyCode::Char('w') => {
+                    self.toggle_detail_wrap();
+                    KeyAction::None
+                }
+                KeyCode::Tab => {
+                    self.toggle_focus();
+                    KeyAction::None
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if self.focused_pane == FocusedPane::Table {
+                        self.move_down(1);
+                    } else {
+                        self.scroll_detail_down(1);
+                    }
+                    KeyAction::None
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if self.focused_pane == FocusedPane::Table {
+                        self.move_up(1);
+                    } else {
+                        self.scroll_detail_up(1);
+                    }
+                    KeyAction::None
+                }
+                KeyCode::Char('g') => {
+                    if self.focused_pane == FocusedPane::Table {
+                        self.select_first();
+                    } else {
+                        self.scroll_detail_top();
+                    }
+                    KeyAction::None
+                }
+                KeyCode::Char('G') => {
+                    if self.focused_pane == FocusedPane::Table {
+                        self.select_last();
+                    } else {
+                        self.scroll_detail_bottom();
+                    }
+                    KeyAction::None
+                }
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.focused_pane == FocusedPane::Table {
+                        self.half_page_down();
+                    } else {
+                        self.scroll_detail_half_page_down();
+                    }
+                    KeyAction::None
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.focused_pane == FocusedPane::Table {
+                        self.half_page_up();
+                    } else {
+                        self.scroll_detail_half_page_up();
+                    }
+                    KeyAction::None
+                }
+                KeyCode::Char('r') => KeyAction::RefreshNow,
+                _ => KeyAction::None,
+            },
+        }
+    }
+}
+
+fn spawn_refresh(
+    companion_path: &Path,
+    mode: RefreshMode,
+    generation: u64,
+    tx: &mpsc::Sender<RefreshResponse>,
+) {
+    let companion = companion_path.to_path_buf();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let outcome = fetch_refresh_payload(&companion, mode);
+        let _ = tx.send(RefreshResponse {
+            generation,
+            mode,
+            outcome,
+        });
+    });
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     mut app: App,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let refresh_interval = Duration::from_secs(3);
+    let (tx, rx) = mpsc::channel::<RefreshResponse>();
+    let mut generation: u64 = 1;
+    let mut refresh_in_flight = true;
     let mut last_refresh = Instant::now();
+    spawn_refresh(&app.companion_path, app.refresh_mode(), generation, &tx);
 
     loop {
+        while let Ok(msg) = rx.try_recv() {
+            if msg.generation == generation && msg.mode == app.refresh_mode() {
+                refresh_in_flight = false;
+                last_refresh = Instant::now();
+                app.apply_refresh_outcome(msg.outcome);
+            }
+        }
+
         terminal.draw(|f| render_ui(f, &mut app))?;
 
         let time_until_refresh = refresh_interval.saturating_sub(last_refresh.elapsed());
-        let poll_timeout = time_until_refresh.min(Duration::from_millis(250));
+        let poll_timeout = time_until_refresh.min(Duration::from_millis(100));
 
         if event::poll(poll_timeout)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    match app.input_mode {
-                        InputMode::Filter => match key.code {
-                            KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char('\r') => {
-                                app.input_mode = InputMode::Normal;
-                                app.focused_pane = FocusedPane::Table;
-                            }
-                            KeyCode::Char('j') | KeyCode::Char('m')
-                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                app.input_mode = InputMode::Normal;
-                                app.focused_pane = FocusedPane::Table;
-                            }
-                            KeyCode::Esc | KeyCode::Char('[')
-                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                app.filter_query.clear();
-                                app.apply_filter();
-                                app.input_mode = InputMode::Normal;
-                            }
-                            KeyCode::Backspace => {
-                                app.filter_query.pop();
-                                app.apply_filter();
-                            }
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                app.filter_query.clear();
-                                app.apply_filter();
-                                app.input_mode = InputMode::Normal;
-                            }
-                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                app.filter_query.push(c);
-                                app.apply_filter();
-                            }
-                            _ => {}
-                        },
-                        InputMode::ConfirmCancel {
-                            ref job_id,
-                            ref workspace,
-                        } => {
-                            let id = job_id.clone();
-                            let ws = workspace.clone();
-                            app.input_mode = InputMode::Normal;
-                            if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
-                                app.execute_cancel(&id, ws.as_deref());
-                            }
+                    match app.handle_key_event(key) {
+                        KeyAction::Quit => break,
+                        KeyAction::RefreshNow => {
+                            generation += 1;
+                            refresh_in_flight = true;
+                            last_refresh = Instant::now();
+                            spawn_refresh(&app.companion_path, app.refresh_mode(), generation, &tx);
                         }
-                        InputMode::ConfirmClear { .. } => {
-                            app.input_mode = InputMode::Normal;
-                            if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
-                                app.execute_clear();
-                            }
-                        }
-                        InputMode::Normal => match key.code {
-                            KeyCode::Char('q') => break,
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                break;
-                            }
-                            KeyCode::Char('/') => {
-                                app.input_mode = InputMode::Filter;
-                            }
-                            KeyCode::Char('c') => {
-                                app.request_cancel_selected();
-                            }
-                            KeyCode::Char('X') => {
-                                app.request_clear();
-                            }
-                            KeyCode::Char('a') => {
-                                app.all_workspaces = !app.all_workspaces;
-                                app.refresh();
-                            }
-                            KeyCode::Char('w') => {
-                                app.toggle_detail_wrap();
-                            }
-                            KeyCode::Tab => {
-                                app.toggle_focus();
-                            }
-                            KeyCode::Char('j') | KeyCode::Down => {
-                                if app.focused_pane == FocusedPane::Table {
-                                    app.move_down(1);
-                                } else {
-                                    app.scroll_detail_down(1);
-                                }
-                            }
-                            KeyCode::Char('k') | KeyCode::Up => {
-                                if app.focused_pane == FocusedPane::Table {
-                                    app.move_up(1);
-                                } else {
-                                    app.scroll_detail_up(1);
-                                }
-                            }
-                            KeyCode::Char('g') => {
-                                if app.focused_pane == FocusedPane::Table {
-                                    app.select_first();
-                                } else {
-                                    app.scroll_detail_top();
-                                }
-                            }
-                            KeyCode::Char('G') => {
-                                if app.focused_pane == FocusedPane::Table {
-                                    app.select_last();
-                                } else {
-                                    app.scroll_detail_bottom();
-                                }
-                            }
-                            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if app.focused_pane == FocusedPane::Table {
-                                    app.half_page_down();
-                                } else {
-                                    app.scroll_detail_half_page_down();
-                                }
-                            }
-                            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if app.focused_pane == FocusedPane::Table {
-                                    app.half_page_up();
-                                } else {
-                                    app.scroll_detail_half_page_up();
-                                }
-                            }
-                            KeyCode::Char('r') => {
-                                app.refresh();
-                                last_refresh = Instant::now();
-                            }
-                            _ => {}
-                        },
+                        KeyAction::None => {}
                     }
                 }
             }
         }
 
-        if last_refresh.elapsed() >= refresh_interval {
-            app.refresh();
+        if !refresh_in_flight && last_refresh.elapsed() >= refresh_interval {
+            generation += 1;
+            refresh_in_flight = true;
             last_refresh = Instant::now();
+            spawn_refresh(&app.companion_path, app.refresh_mode(), generation, &tx);
         }
 
         if app.should_quit {
@@ -2499,9 +2797,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     setup_panic_hook();
 
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)?;
-    let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -2518,6 +2816,10 @@ mod tests {
 
     #[test]
     fn test_status_category_classification() {
+        assert_eq!(
+            StatusCategory::from_status("pending"),
+            StatusCategory::Active
+        );
         assert_eq!(
             StatusCategory::from_status("queued"),
             StatusCategory::Active
@@ -2579,6 +2881,7 @@ mod tests {
                 agent_name: Some("coder".to_string()),
             }),
             error_message: None,
+            agent_output: None,
             log_file: Some("/tmp/task-123.log".to_string()),
         };
 
@@ -2638,26 +2941,7 @@ mod tests {
             let mut app = App {
                 companion_path: PathBuf::from("/tmp"),
                 workspace_root: "/home/user/project".to_string(),
-                jobs: Vec::new(),
-                running_count: 0,
-                recent_count: 0,
-                table_state: TableState::default(),
-                should_quit: false,
-                last_error: None,
-                visible_rows: 10,
-                focused_pane: FocusedPane::Table,
-                detail_scroll: 0,
-                detail_auto_follow: true,
-                detail_visible_lines: 10,
-                detail_total_lines: 0,
-                detail_cache: None,
-                detail_wrap: true,
-                last_selected_job_id: None,
-                all_jobs: Vec::new(),
-                filter_query: String::new(),
-                input_mode: InputMode::Normal,
-                all_workspaces: false,
-                job_workspaces: HashMap::new(),
+                ..Default::default()
             };
             terminal.draw(|f| render_ui(f, &mut app)).unwrap();
         }
@@ -2844,9 +3128,8 @@ mod tests {
             elapsed: "10s".to_string(),
             request_first_line: "do something".to_string(),
             request_full: "do something".to_string(),
-            updated_at: None,
-            created_at: None,
             log_file: Some("/tmp/nonexistent-trace.log".to_string()),
+            ..Default::default()
         };
 
         // 1. With job selected, large terminal (detail pane ON)
@@ -2863,22 +3146,10 @@ mod tests {
                 s.select(Some(0));
                 s
             },
-            should_quit: false,
-            last_error: None,
-            visible_rows: 10,
             focused_pane: FocusedPane::Detail,
-            detail_scroll: 0,
-            detail_auto_follow: true,
-            detail_visible_lines: 10,
-            detail_total_lines: 0,
-            detail_cache: None,
-            detail_wrap: true,
             last_selected_job_id: Some("task-test-1".to_string()),
             all_jobs: vec![sample_job.clone()],
-            filter_query: String::new(),
-            input_mode: InputMode::Normal,
-            all_workspaces: false,
-            job_workspaces: HashMap::new(),
+            ..Default::default()
         };
         terminal.draw(|f| render_ui(f, &mut app)).unwrap();
 
@@ -2888,26 +3159,7 @@ mod tests {
         let mut app_no_jobs = App {
             companion_path: PathBuf::from("/tmp"),
             workspace_root: "/test".to_string(),
-            jobs: Vec::new(),
-            running_count: 0,
-            recent_count: 0,
-            table_state: TableState::default(),
-            should_quit: false,
-            last_error: None,
-            visible_rows: 10,
-            focused_pane: FocusedPane::Table,
-            detail_scroll: 0,
-            detail_auto_follow: true,
-            detail_visible_lines: 10,
-            detail_total_lines: 0,
-            detail_cache: None,
-            detail_wrap: true,
-            last_selected_job_id: None,
-            all_jobs: Vec::new(),
-            filter_query: String::new(),
-            input_mode: InputMode::Normal,
-            all_workspaces: false,
-            job_workspaces: HashMap::new(),
+            ..Default::default()
         };
         terminal.draw(|f| render_ui(f, &mut app_no_jobs)).unwrap();
 
@@ -2925,22 +3177,9 @@ mod tests {
                 s.select(Some(0));
                 s
             },
-            should_quit: false,
-            last_error: None,
-            visible_rows: 10,
-            focused_pane: FocusedPane::Table,
-            detail_scroll: 0,
-            detail_auto_follow: true,
-            detail_visible_lines: 10,
-            detail_total_lines: 0,
-            detail_cache: None,
-            detail_wrap: true,
             last_selected_job_id: Some("task-test-1".to_string()),
             all_jobs: vec![sample_job],
-            filter_query: String::new(),
-            input_mode: InputMode::Normal,
-            all_workspaces: false,
-            job_workspaces: HashMap::new(),
+            ..Default::default()
         };
         terminal.draw(|f| render_ui(f, &mut app_small)).unwrap();
     }
@@ -2956,9 +3195,7 @@ mod tests {
             elapsed: "5m".to_string(),
             request_first_line: "Implement filter feature".to_string(),
             request_full: "Implement filter feature".to_string(),
-            updated_at: None,
-            created_at: None,
-            log_file: None,
+            ..Default::default()
         };
 
         // 1. Job ID (case-insensitive substring)
@@ -2999,9 +3236,7 @@ mod tests {
             elapsed: "12s".to_string(),
             request_first_line: "do a review".to_string(),
             request_full: "do a review".to_string(),
-            updated_at: None,
-            created_at: None,
-            log_file: None,
+            ..Default::default()
         };
 
         assert!(matches_filter(&job, ""));
@@ -3027,9 +3262,7 @@ mod tests {
             elapsed: "1s".to_string(),
             request_first_line: "apple task".to_string(),
             request_full: "apple task".to_string(),
-            updated_at: None,
-            created_at: None,
-            log_file: None,
+            ..Default::default()
         };
         let job2 = JobItem {
             id: "task-banana".to_string(),
@@ -3040,9 +3273,7 @@ mod tests {
             elapsed: "2s".to_string(),
             request_first_line: "banana task".to_string(),
             request_full: "banana task".to_string(),
-            updated_at: None,
-            created_at: None,
-            log_file: None,
+            ..Default::default()
         };
 
         let mut app = App {
@@ -3085,9 +3316,7 @@ mod tests {
                 elapsed: "10s".to_string(),
                 request_first_line: "terminal job".to_string(),
                 request_full: "terminal job".to_string(),
-                updated_at: None,
-                created_at: None,
-                log_file: None,
+                ..Default::default()
             };
 
             let mut app = App {
@@ -3115,9 +3344,7 @@ mod tests {
             elapsed: "1m".to_string(),
             request_first_line: "work".to_string(),
             request_full: "work".to_string(),
-            updated_at: None,
-            created_at: None,
-            log_file: None,
+            ..Default::default()
         }
     }
 
@@ -3162,7 +3389,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cancel_in_own_workspace_carries_no_workspace_override() {
+    fn test_cancel_in_own_workspace_passes_known_workspace() {
         let job = running_job("job-here");
         let mut app = app_in_all_workspaces(
             job,
@@ -3178,7 +3405,7 @@ mod tests {
             app.input_mode,
             InputMode::ConfirmCancel {
                 job_id: "job-here".to_string(),
-                workspace: None,
+                workspace: Some("/home/me/here".to_string()),
             }
         );
     }
@@ -3300,7 +3527,10 @@ mod tests {
 
             // 3. Confirmation prompt (Clear)
             let mut app = App {
-                input_mode: InputMode::ConfirmClear { count: 4 },
+                input_mode: InputMode::ConfirmClear {
+                    count: 4,
+                    targets: vec!["/repo".to_string()],
+                },
                 ..Default::default()
             };
             terminal.draw(|f| render_ui(f, &mut app)).unwrap();
@@ -3396,9 +3626,7 @@ mod tests {
             elapsed: "10s".to_string(),
             request_first_line: "line 1".to_string(),
             request_full: "line 1\nline 2\nline 3".to_string(),
-            updated_at: None,
-            created_at: None,
-            log_file: None,
+            ..Default::default()
         };
 
         let lines = load_detail_lines(&job_with_req, 80, true);
@@ -3573,13 +3801,83 @@ if (args.includes("--json")) {
         app.request_clear();
 
         // Count must be sum of cleared jobs from repo1 (2) + repo2 (1) = 3
-        assert_eq!(app.input_mode, InputMode::ConfirmClear { count: 3 });
+        assert_eq!(
+            app.input_mode,
+            InputMode::ConfirmClear {
+                count: 3,
+                targets: vec!["/repo1".to_string(), "/repo2".to_string()],
+            }
+        );
 
         // Missing path must be reported in error line
         assert!(app.last_error.is_some());
         let err = app.last_error.as_ref().unwrap();
         assert!(err.contains("hash-no-path"));
         assert!(err.contains("cannot be targeted"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_single_workspace_clear_reaches_descendant_workspaces() {
+        // The single-workspace view merges in jobs from worktrees nested under
+        // the root. Clearing must reach those workspaces too, not only the one
+        // the companion resolves from the TUI's working directory.
+        let temp_dir =
+            std::env::temp_dir().join(format!("oco-tui-clear-desc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let script_path = temp_dir.join("mock_companion.js");
+        let log_path = temp_dir.join("calls.log");
+
+        let script = format!(
+            r#"
+const fs = require("fs");
+const args = process.argv.slice(2);
+fs.appendFileSync({log:?}, args.join(" ") + "\n");
+const wsIdx = args.indexOf("--workspace");
+const ws = wsIdx >= 0 ? args[wsIdx + 1] : "";
+console.log(JSON.stringify({{ cleared: ws === "/root/wt" ? ["job-a", "job-b"] : [] }}));
+"#,
+            log = log_path.to_string_lossy()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let mut job_workspaces = HashMap::new();
+        for id in ["job-a", "job-b", "job-run"] {
+            job_workspaces.insert(
+                id.to_string(),
+                WorkspaceInfo {
+                    label: "wt".to_string(),
+                    path: Some("/root/wt".to_string()),
+                },
+            );
+        }
+
+        let mut app = App {
+            all_workspaces: false,
+            workspace_root: "/root".to_string(),
+            companion_path: script_path,
+            job_workspaces,
+            ..Default::default()
+        };
+
+        app.request_clear();
+        assert_eq!(
+            app.input_mode,
+            InputMode::ConfirmClear {
+                count: 2,
+                targets: vec!["/root/wt".to_string()],
+            }
+        );
+
+        let targets = match &app.input_mode {
+            InputMode::ConfirmClear { targets, .. } => targets.clone(),
+            _ => panic!("expected ConfirmClear"),
+        };
+        app.execute_clear(&targets);
+        let calls = std::fs::read_to_string(&log_path).unwrap();
+        assert!(calls.contains("clear --workspace /root/wt --json"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -3634,15 +3932,13 @@ console.log(JSON.stringify({ cleared: [] }));
             ..Default::default()
         };
 
-        app.execute_clear();
+        app.execute_clear(&["/fail".to_string(), "/ok".to_string()]);
 
-        // Failure on /fail should not abort execution, and errors should report both
-        // the failed workspace and the skipped missing-path workspace
+        // Failure on /fail should not abort execution on /ok
         assert!(app.last_error.is_some());
         let err = app.last_error.as_ref().unwrap();
         assert!(err.contains("clear failed for /fail"));
         assert!(err.contains("simulated clear failure"));
-        assert!(err.contains("orphan-ws"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -3733,7 +4029,13 @@ console.log(JSON.stringify({ cleared: [] }));
 
         app.request_clear();
 
-        assert_eq!(app.input_mode, InputMode::ConfirmClear { count: 0 });
+        assert_eq!(
+            app.input_mode,
+            InputMode::ConfirmClear {
+                count: 0,
+                targets: Vec::new(),
+            }
+        );
         assert_eq!(app.last_error, None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -3869,6 +4171,7 @@ console.log(JSON.stringify({ cleared: [] }));
             elapsed_ms: None,
             request: None,
             error_message: None,
+            agent_output: None,
             log_file: None,
         };
 
@@ -4126,5 +4429,579 @@ console.log(JSON.stringify({ cleared: [] }));
             ..Default::default()
         };
         assert!(!app_empty.should_show_workspace_columns());
+    }
+
+    #[test]
+    fn test_request_clear_only_targets_succeeded_nonempty_dry_runs() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("oco-tui-clear-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let script_path = temp_dir.join("mock_companion.js");
+        let log_path = temp_dir.join("calls.log");
+
+        let script = format!(
+            r#"
+const fs = require("fs");
+const args = process.argv.slice(2);
+fs.appendFileSync({log:?}, args.join(" ") + "\n");
+const wsIdx = args.indexOf("--workspace");
+const ws = wsIdx >= 0 ? args[wsIdx + 1] : "";
+if (ws === "/fail") {{
+    process.stderr.write("dry-run fail\n");
+    process.exit(1);
+}} else if (ws === "/empty") {{
+    console.log(JSON.stringify({{ cleared: [] }}));
+}} else if (ws === "/ok") {{
+    console.log(JSON.stringify({{ cleared: ["job-ok-1"] }}));
+}} else {{
+    console.log(JSON.stringify({{ cleared: ["unexpected"] }}));
+}}
+"#,
+            log = log_path.to_string_lossy()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let mut job_workspaces = HashMap::new();
+        job_workspaces.insert(
+            "job-fail".to_string(),
+            WorkspaceInfo {
+                label: "fail".to_string(),
+                path: Some("/fail".to_string()),
+            },
+        );
+        job_workspaces.insert(
+            "job-empty".to_string(),
+            WorkspaceInfo {
+                label: "empty".to_string(),
+                path: Some("/empty".to_string()),
+            },
+        );
+        job_workspaces.insert(
+            "job-ok".to_string(),
+            WorkspaceInfo {
+                label: "ok".to_string(),
+                path: Some("/ok".to_string()),
+            },
+        );
+
+        let mut app = App {
+            all_workspaces: true,
+            companion_path: script_path,
+            job_workspaces,
+            ..Default::default()
+        };
+
+        app.request_clear();
+
+        assert_eq!(
+            app.input_mode,
+            InputMode::ConfirmClear {
+                count: 1,
+                targets: vec!["/ok".to_string()],
+            }
+        );
+
+        // Simulate a workspace discovered while the dialog was open
+        app.job_workspaces.insert(
+            "job-new".to_string(),
+            WorkspaceInfo {
+                label: "discovered-later".to_string(),
+                path: Some("/discovered-later".to_string()),
+            },
+        );
+
+        let action = app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(action, KeyAction::RefreshNow);
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        let calls = std::fs::read_to_string(&log_path).unwrap();
+        let exec_lines: Vec<&str> = calls
+            .lines()
+            .filter(|l| !l.contains("--dry-run"))
+            .collect();
+        assert_eq!(exec_lines, vec!["clear --workspace /ok --json"]);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_toggle_all_workspaces_and_error_branch_clears_jobs_and_preserves_refresh_error() {
+        let mut job_workspaces = HashMap::new();
+        job_workspaces.insert(
+            "job-other".to_string(),
+            WorkspaceInfo {
+                label: "other/repo".to_string(),
+                path: Some("/other/repo".to_string()),
+            },
+        );
+        let job = running_job("job-other");
+        let mut app = App {
+            all_workspaces: true,
+            workspace_root: "/here/repo".to_string(),
+            jobs: vec![job.clone()],
+            all_jobs: vec![job.clone()],
+            running_count: 1,
+            job_workspaces: job_workspaces.clone(),
+            ..Default::default()
+        };
+        app.table_state.select(Some(0));
+
+        // 1. Toggling `a` clears stale global state immediately
+        app.toggle_all_workspaces();
+        assert!(!app.all_workspaces);
+        assert!(app.jobs.is_empty());
+        assert!(app.all_jobs.is_empty());
+        assert!(app.job_workspaces.is_empty());
+        assert_eq!(app.running_count, 0);
+
+        // 2. Refresh error branch resets any retained jobs/workspaces
+        app.jobs = vec![job.clone()];
+        app.all_jobs = vec![job];
+        app.job_workspaces = job_workspaces;
+        app.running_count = 1;
+        app.apply_refresh_outcome(Err("companion failed: boom".to_string()));
+        assert!(app.jobs.is_empty());
+        assert!(app.all_jobs.is_empty());
+        assert!(app.job_workspaces.is_empty());
+        assert_eq!(app.running_count, 0);
+        assert!(app.has_refresh_error);
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("companion failed: boom")
+        );
+
+        // 3. A subsequent clear dry-run (now over 0 targets) must not wipe the refresh error
+        app.request_clear();
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("companion failed: boom")
+        );
+    }
+
+    #[test]
+    fn test_merge_descendant_jobs_keeps_known_workspace_root_for_legacy_root_state() {
+        let base_job = JobItem::from_raw(RawJob {
+            id: "job-legacy".to_string(),
+            status: Some("completed".to_string()),
+            ..Default::default()
+        });
+
+        let mut loaded_ws = HashMap::new();
+        loaded_ws.insert(
+            "job-legacy".to_string(),
+            WorkspaceInfo {
+                label: "abc123def456".to_string(),
+                path: None,
+            },
+        );
+
+        let mut app = App {
+            workspace_root: "/home/user/repo".to_string(),
+            all_jobs: vec![base_job],
+            ..Default::default()
+        };
+
+        app.merge_descendant_jobs(Vec::new(), &loaded_ws);
+
+        let info = app.job_workspaces.get("job-legacy").unwrap();
+        assert_eq!(info.path.as_deref(), Some("/home/user/repo"));
+        assert_eq!(info.label, "user/repo");
+    }
+
+    #[test]
+    fn test_wrap_text_multibyte_utf8_does_not_panic_and_respects_char_width() {
+        let text = "🦀🦀🦀🦀🦀 café naïve 日本語テスト文字列";
+        let wrapped = wrap_text(text, 4);
+        assert!(wrapped.len() >= 4);
+        for line in &wrapped {
+            assert!(
+                line.chars().count() <= 4,
+                "wrapped line exceeded width: {line:?}"
+            );
+        }
+        assert_eq!(wrapped[0], "🦀🦀🦀🦀");
+        assert_eq!(wrapped[1], "🦀");
+
+        assert_eq!(wrap_text("héllo\nwörld", 0), vec!["héllo", "wörld"]);
+    }
+
+    #[test]
+    fn test_negative_elapsed_ms_deserializes_and_clamps_to_zero() {
+        let json = r#"{
+            "workspaceRoot": "/tmp/test",
+            "running": [
+                {
+                    "id": "job-skew",
+                    "status": "running",
+                    "elapsedMs": -500
+                }
+            ],
+            "latestFinished": null,
+            "recent": []
+        }"#;
+
+        let parsed: StatusOutput = serde_json::from_str(json).expect("negative elapsedMs must parse");
+        assert_eq!(parsed.running[0].elapsed_ms, Some(-500));
+
+        let item = JobItem::from_raw_at(parsed.running[0].clone(), 0);
+        assert_eq!(item.elapsed, "<1s");
+        assert_eq!(derive_elapsed(None, Some(-1), None, None, false, 0), "<1s");
+    }
+
+    #[test]
+    fn test_filter_mode_esc_cancels_and_plain_left_bracket_appends() {
+        let mut app = App {
+            input_mode: InputMode::Filter,
+            filter_query: "abc".to_string(),
+            ..Default::default()
+        };
+
+        // Plain `[` must type into filter_query, not cancel
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Filter);
+        assert_eq!(app.filter_query, "abc[");
+
+        // Plain Esc (no Ctrl modifier) must cancel and clear filter
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.filter_query, "");
+
+        // Ctrl-[ must also cancel and clear filter
+        app.input_mode = InputMode::Filter;
+        app.filter_query = "xyz".to_string();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.filter_query, "");
+    }
+
+    #[test]
+    fn test_cancel_single_workspace_worktree_passes_workspace() {
+        let job = running_job("job-wt");
+        let mut job_workspaces = HashMap::new();
+        job_workspaces.insert(
+            "job-wt".to_string(),
+            WorkspaceInfo {
+                label: "worktrees/wt1".to_string(),
+                path: Some("/repo/.claude/worktrees/wt1".to_string()),
+            },
+        );
+        let mut app = App {
+            all_workspaces: false,
+            workspace_root: "/repo".to_string(),
+            jobs: vec![job],
+            job_workspaces,
+            ..Default::default()
+        };
+        app.table_state.select(Some(0));
+
+        app.request_cancel_selected();
+        assert_eq!(app.last_error, None);
+        assert_eq!(
+            app.input_mode,
+            InputMode::ConfirmCancel {
+                job_id: "job-wt".to_string(),
+                workspace: Some("/repo/.claude/worktrees/wt1".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn test_cancel_refused_for_non_running_active_statuses() {
+        for status in &["queued", "pending", "starting", "investigating", "finalizing"] {
+            let job = JobItem {
+                id: "job-nonrun".to_string(),
+                status: (*status).to_string(),
+                status_category: StatusCategory::from_status(status),
+                ..Default::default()
+            };
+            let mut app = App {
+                jobs: vec![job],
+                workspace_root: "/repo".to_string(),
+                ..Default::default()
+            };
+            app.table_state.select(Some(0));
+
+            app.request_cancel_selected();
+            assert_eq!(app.input_mode, InputMode::Normal);
+            let err = app.last_error.as_ref().expect("non-running job must be refused");
+            assert!(
+                err.contains("running"),
+                "expected clear message mentioning 'running', got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cancel_error_preserved_across_immediate_refresh() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("oco-tui-cancel-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let script_path = temp_dir.join("mock_companion.js");
+        std::fs::write(
+            &script_path,
+            "process.stderr.write('cancel boom\\n'); process.exit(1);\n",
+        )
+        .unwrap();
+
+        let mut app = App {
+            companion_path: script_path,
+            all_workspaces: true,
+            ..Default::default()
+        };
+
+        app.execute_cancel_no_refresh("job-1", Some("/repo"));
+        assert!(app.last_error.as_deref().unwrap().contains("cancel boom"));
+
+        // Immediate refresh succeeds: error must still be preserved
+        app.apply_refresh_outcome(Ok(RefreshPayload::AllWorkspaces {
+            jobs: Vec::new(),
+            workspaces: HashMap::new(),
+        }));
+        assert!(app.last_error.as_deref().unwrap().contains("cancel boom"));
+
+        // Subsequent periodic refresh clears it
+        app.apply_refresh_outcome(Ok(RefreshPayload::AllWorkspaces {
+            jobs: Vec::new(),
+            workspaces: HashMap::new(),
+        }));
+        assert_eq!(app.last_error, None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_resolve_companion_state_dir_with_env_override_even_when_empty() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("oco-tui-env-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let empty_override = temp_dir.join("override_empty");
+        let populated = temp_dir.join("populated");
+        std::fs::create_dir_all(&empty_override).unwrap();
+        std::fs::create_dir_all(populated.join("ws1")).unwrap();
+        std::fs::write(populated.join("ws1").join("state.json"), b"{}").unwrap();
+
+        let candidates = vec![empty_override.join("state"), populated.clone()];
+        let resolved = resolve_companion_state_dir_with(
+            Some(empty_override.to_str().unwrap()),
+            &candidates,
+        );
+        assert_eq!(resolved, empty_override.join("state"));
+
+        // When override is unset or empty string, fall back to populated candidate
+        assert_eq!(
+            resolve_companion_state_dir_with(None, &candidates),
+            populated
+        );
+        assert_eq!(
+            resolve_companion_state_dir_with(Some(""), &candidates),
+            populated
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_raw_job_deserializes_agent_output_and_error_message() {
+        let json = r#"{
+            "id": "job-fail-1",
+            "status": "failed",
+            "errorMessage": "Canceled by user",
+            "agentOutput": "Partial answer before failure"
+        }"#;
+
+        let raw: RawJob = serde_json::from_str(json).expect("should deserialize");
+        let item = JobItem::from_raw_at(raw, 0);
+        assert_eq!(item.error_message.as_deref(), Some("Canceled by user"));
+        assert_eq!(
+            item.agent_output.as_deref(),
+            Some("Partial answer before failure")
+        );
+    }
+
+    #[test]
+    fn test_load_detail_lines_shows_error_message_and_agent_output() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("oco-tui-detail-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let line_text = |l: &Line<'_>| -> String {
+            l.spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+
+        // 1. Failed job with errorMessage and agentOutput (no result JSON)
+        let failed_job = JobItem {
+            id: "job-failed".to_string(),
+            status: "failed".to_string(),
+            status_category: StatusCategory::Failed,
+            request_full: "do work".to_string(),
+            error_message: Some("Canceled by user".to_string()),
+            agent_output: Some("Saved agent answer".to_string()),
+            ..Default::default()
+        };
+        let lines = load_detail_lines(&failed_job, 80, true);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(texts.iter().any(|t| t.starts_with("--- Error ")));
+        assert!(texts.iter().any(|t| t == "Canceled by user"));
+        assert!(texts
+            .iter()
+            .any(|t| t.starts_with("--- Agent Output (saved before failure) ")));
+        assert!(texts.iter().any(|t| t == "Saved agent answer"));
+        assert!(!texts
+            .iter()
+            .any(|t| t == "No trace log available for this job."));
+
+        // 2. Completed job with agentOutput and no result JSON
+        let completed_no_json = JobItem {
+            id: "job-comp-no-json".to_string(),
+            status: "completed".to_string(),
+            status_category: StatusCategory::Completed,
+            request_full: "do work".to_string(),
+            agent_output: Some("Output from job record".to_string()),
+            ..Default::default()
+        };
+        let texts_comp: Vec<String> = load_detail_lines(&completed_no_json, 80, true)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert!(texts_comp.iter().any(|t| t.starts_with("--- Agent Output ")));
+        assert!(texts_comp.iter().any(|t| t == "Output from job record"));
+
+        // 3. When result JSON exists, rendered JSON wins over agentOutput
+        let log_path = temp_dir.join("job-with-json.log");
+        let json_path = temp_dir.join("job-with-json.json");
+        std::fs::write(&json_path, r#"{"rendered":"Rendered from JSON"}"#).unwrap();
+        let with_json = JobItem {
+            id: "job-with-json".to_string(),
+            status: "completed".to_string(),
+            status_category: StatusCategory::Completed,
+            request_full: "do work".to_string(),
+            agent_output: Some("Record fallback".to_string()),
+            log_file: Some(log_path.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let texts_json: Vec<String> = load_detail_lines(&with_json, 80, true)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert!(texts_json.iter().any(|t| t == "Rendered from JSON"));
+        assert!(!texts_json.iter().any(|t| t == "Record fallback"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_visible_detail_slice_handles_large_scroll_beyond_u16_max() {
+        let lines: Vec<Line<'static>> = (0..70_000)
+            .map(|i| Line::from(Span::raw(format!("line-{i}"))))
+            .collect();
+        let slice = visible_detail_slice(&lines, 66_000, 4);
+        let texts: Vec<String> = slice
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["line-66000", "line-66001", "line-66002", "line-66003"]
+        );
+    }
+
+    #[test]
+    fn test_read_file_stamp_detects_mtime_change_with_same_length() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("oco-tui-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("same_len.log");
+
+        std::fs::write(&file_path, b"aaaa").unwrap();
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(&file_path).unwrap().set_modified(t1).unwrap();
+        let stamp1 = read_file_stamp(&file_path).unwrap();
+
+        std::fs::write(&file_path, b"bbbb").unwrap();
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_005);
+        File::options().write(true).open(&file_path).unwrap().set_modified(t2).unwrap();
+        let stamp2 = read_file_stamp(&file_path).unwrap();
+
+        assert_eq!(stamp1.len, stamp2.len);
+        assert_ne!(stamp1, stamp2);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_read_log_tail_with_limits_checks_byte_before_seek_pos() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("oco-tui-tail-seek-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let log_path = temp_dir.join("tail.log");
+
+        // Bytes: "first\n" (6) + "second\n" (7) + "third\n" (6) = 19
+        std::fs::write(&log_path, b"first\nsecond\nthird\n").unwrap();
+
+        // seek_pos = 19 - 13 = 6; byte[5] == '\n', so "second" is complete and must be kept
+        let aligned = read_log_tail_with_limits(&log_path, 13, 100).unwrap();
+        assert_eq!(aligned, vec!["second", "third"]);
+
+        // seek_pos = 19 - 11 = 8; byte[7] == 'e', so "cond" is partial and must be dropped
+        let mid_line = read_log_tail_with_limits(&log_path, 11, 100).unwrap();
+        assert_eq!(mid_line, vec!["third"]);
+
+        // seek_pos = 19 - 14 = 5; byte[4] == 't', tail starts at "\nsecond\nthird\n"
+        let at_newline = read_log_tail_with_limits(&log_path, 14, 100).unwrap();
+        assert_eq!(at_newline, vec!["second", "third"]);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_trace_line_does_not_match_completed_or_failed_inside_args() {
+        assert_eq!(
+            parse_trace_line("tool: bash (echo completed)"),
+            TraceLine::ToolCall {
+                timestamp: None,
+                name: "bash".to_string(),
+                args: "echo completed".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_trace_line("tool: bash (echo failed: not really)"),
+            TraceLine::ToolCall {
+                timestamp: None,
+                name: "bash".to_string(),
+                args: "echo failed: not really".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_trace_line("tool: bash completed (echo hi)"),
+            TraceLine::ToolDone {
+                timestamp: None,
+                name: "bash".to_string(),
+                duration: Some("echo hi".to_string()),
+            }
+        );
+
+        assert_eq!(
+            parse_trace_line("tool: bash failed: exit 1"),
+            TraceLine::Other {
+                timestamp: None,
+                text: "tool: bash failed: exit 1".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_trace_line("tool: completed_tool (arg)"),
+            TraceLine::ToolCall {
+                timestamp: None,
+                name: "completed_tool".to_string(),
+                args: "arg".to_string(),
+            }
+        );
     }
 }
