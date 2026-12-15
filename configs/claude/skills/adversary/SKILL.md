@@ -49,7 +49,7 @@ answering those makes the plan worse, not better.
    where `$COMPANION` is
    `~/.claude/plugins/cache/tasict-opencode-plugin-cc/opencode/*/scripts/opencode-companion.mjs`.
 
-   The seat defaults to codex `gpt-6.2-astra` at xhigh in codex's read-only
+   The seat defaults to codex `gpt-6.3-astra` at xhigh in codex's read-only
    sandbox. Do not pass `--backend opencode`: that backend is deprecated (see
    the `delegation` skill).
 

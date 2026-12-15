@@ -17,8 +17,8 @@ itself.
 | Seat | Default | Fallback |
 |---|---|---|
 | `coder` | agy `gemini-4-hydrogen-high` | codex `gpt-6.2-sol` high |
-| `reviewer` | codex `gpt-6.2-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
-| `adversary` | codex `gpt-6.2-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
+| `reviewer` | codex `gpt-6.3-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
+| `adversary` | codex `gpt-6.3-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
 
 Astra is the strongest model on either plan (AA Intelligence 62, against
 Hydrogen xhigh's 54), but it spends Plus quota fastest, so it sits on the short
