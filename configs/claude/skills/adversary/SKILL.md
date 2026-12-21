@@ -53,10 +53,21 @@ answering those makes the plan worse, not better.
    sandbox. Do not pass `--backend opencode`: that backend is deprecated (see
    the `delegation` skill).
 
-3. **Poll from the repository directory.** The companion keys job state by
+3. **Watch from the repository directory.** The companion keys job state by
    workspace, so `status` run from anywhere else reports `unknown`. Phase never
-   changes mid-run, so a heartbeat proves nothing on its own. Wait for the job
-   to finish and read it with `node "$COMPANION" result <job-id>`.
+   changes mid-run, so a heartbeat proves nothing on its own.
+
+   The plugin's PostToolUse hook answers the dispatch with an
+   `<opencode-rescue-auto-monitor>` reminder. Start that Monitor before ending
+   the turn; it reports the result when the job finishes. If no reminder
+   arrives, run this with `run_in_background` instead, so its exit wakes you:
+
+   ```
+   until node "$COMPANION" wait-and-result <job-id> --max-wait 600; [ $? -ne 2 ]; do :; done
+   ```
+
+   Do not hand-roll a `status | grep` loop: the markdown `status` output is not
+   a stable interface. Read the result with `node "$COMPANION" result <job-id>`.
 
 4. **Verify the job actually did something.** The companion reports `completed`
    when the process exits, including when the model was rate-limited or cut off
