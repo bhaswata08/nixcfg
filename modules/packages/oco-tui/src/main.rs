@@ -1,3 +1,5 @@
+mod kill;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Stdout};
@@ -207,6 +209,13 @@ pub struct RawJob {
     pub agent_output: Option<String>,
     #[serde(default)]
     pub log_file: Option<String>,
+    /// Detached worker pid, when the companion recorded one.
+    #[serde(default)]
+    pub pid: Option<i64>,
+    /// Field 22 of /proc/<pid>/stat as recorded by the companion. A decimal
+    /// string, but tolerate a bare number.
+    #[serde(default)]
+    pub pid_start_time: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -259,6 +268,10 @@ pub enum InputMode {
         targets: Vec<String>,
         dry_run_errors: Vec<String>,
     },
+    /// Captured at `K` press; execution acts only on this immutable target.
+    ConfirmKill {
+        target: kill::KillTarget,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -310,6 +323,8 @@ pub struct JobItem {
     pub error_message: Option<String>,
     pub agent_output: Option<String>,
     pub log_file: Option<String>,
+    pub pid: Option<i64>,
+    pub pid_start_time: Option<String>,
 }
 
 impl JobItem {
@@ -375,6 +390,12 @@ impl JobItem {
             error_message: raw.error_message,
             agent_output: raw.agent_output,
             log_file: raw.log_file,
+            pid: raw.pid,
+            pid_start_time: match raw.pid_start_time {
+                Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s),
+                Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            },
         }
     }
 }
@@ -851,7 +872,7 @@ pub fn render_trace_entry(entry: &ProcessedTraceEntry, pane_width: u16) -> Line<
     let ts_len = entry
         .line
         .timestamp()
-        .map(|t| t.chars().count() + 1)
+        .map(|t| t.width() + 1)
         .unwrap_or(0);
 
     match &entry.line {
@@ -862,16 +883,13 @@ pub fn render_trace_entry(entry: &ProcessedTraceEntry, pane_width: u16) -> Line<
                 format!("({args})")
             };
 
-            let prefix_len = ts_len + name.chars().count() + 1 + suffix.chars().count();
+            let prefix_len = ts_len + name.width() + 1 + suffix.width();
             let width = pane_width as usize;
 
-            let final_args = if width > 0 && prefix_len + args_display.chars().count() > width {
+            let final_args = if width > 0 && prefix_len + args_display.width() > width {
                 let available = width.saturating_sub(prefix_len);
                 if available >= 1 {
-                    let mut truncated: String = args_display
-                        .chars()
-                        .take(available.saturating_sub(1))
-                        .collect();
+                    let mut truncated = take_width(&args_display, available.saturating_sub(1));
                     truncated.push('\u{2026}');
                     truncated
                 } else {
@@ -938,27 +956,50 @@ pub fn clamp_scroll(scroll: usize, total_lines: usize, visible_lines: usize) -> 
     scroll.min(max_scroll)
 }
 
+/// Longest prefix of s whose display width is at most max_width.
+fn take_width(s: &str, max_width: usize) -> String {
+    let mut acc = 0;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if acc + cw > max_width {
+            break;
+        }
+        acc += cw;
+        out.push(ch);
+    }
+    out
+}
+
 fn push_wrapped_word(
     word: &str,
     max_width: usize,
     result: &mut Vec<String>,
     cur: &mut String,
-    cur_chars: &mut usize,
+    cur_width: &mut usize,
 ) {
     let mut rem = word;
-    let mut rem_chars = rem.chars().count();
-    while rem_chars > max_width {
-        let split_byte = rem
-            .char_indices()
-            .nth(max_width)
-            .map(|(idx, _)| idx)
-            .unwrap_or(rem.len());
-        result.push(rem[..split_byte].to_string());
-        rem = &rem[split_byte..];
-        rem_chars -= max_width;
+    while rem.width() > max_width {
+        let mut acc = 0;
+        let mut split = 0;
+        for (idx, ch) in rem.char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            if acc + cw > max_width {
+                break;
+            }
+            acc += cw;
+            split = idx + ch.len_utf8();
+        }
+        if split == 0 {
+            // A single char wider than the row; emit it alone so we always
+            // make progress.
+            split = rem.chars().next().map(char::len_utf8).unwrap_or(rem.len());
+        }
+        result.push(rem[..split].to_string());
+        rem = &rem[split..];
     }
     cur.push_str(rem);
-    *cur_chars = rem_chars;
+    *cur_width = rem.width();
 }
 
 pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
@@ -972,25 +1013,25 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
             result.push(String::new());
             continue;
         }
-        if trimmed.chars().count() <= max_width {
+        if trimmed.width() <= max_width {
             result.push(trimmed.to_string());
             continue;
         }
         let mut cur = String::new();
-        let mut cur_chars = 0;
+        let mut cur_width = 0;
         for word in trimmed.split_whitespace() {
-            let word_chars = word.chars().count();
+            let word_width = word.width();
             if cur.is_empty() {
-                push_wrapped_word(word, max_width, &mut result, &mut cur, &mut cur_chars);
-            } else if cur_chars + 1 + word_chars <= max_width {
+                push_wrapped_word(word, max_width, &mut result, &mut cur, &mut cur_width);
+            } else if cur_width + 1 + word_width <= max_width {
                 cur.push(' ');
                 cur.push_str(word);
-                cur_chars += 1 + word_chars;
+                cur_width += 1 + word_width;
             } else {
                 result.push(cur);
                 cur = String::new();
-                cur_chars = 0;
-                push_wrapped_word(word, max_width, &mut result, &mut cur, &mut cur_chars);
+                cur_width = 0;
+                push_wrapped_word(word, max_width, &mut result, &mut cur, &mut cur_width);
             }
         }
         if !cur.is_empty() {
@@ -1000,11 +1041,11 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     result
 }
 
-/// Word-wrap a styled line so no visual row exceeds `max_width` columns,
-/// keeping each character's style. Used by the detail pane's wrap mode, where
-/// the alternative is a trace line whose tail is cut off by the pane border.
-/// Continuation rows get `indent` leading spaces so they read as the same
-/// entry rather than as a new log line.
+/// Word-wrap a styled line so no visual row exceeds max_width display
+/// columns, keeping each character's style. Used by the detail pane's wrap
+/// mode, where the alternative is a trace line whose tail is cut off by the
+/// pane border. Continuation rows get indent leading spaces so they read as
+/// the same entry rather than as a new log line.
 pub fn wrap_styled_line(
     line: &Line<'static>,
     max_width: usize,
@@ -1020,8 +1061,9 @@ pub fn wrap_styled_line(
             chars.push((ch, span.style));
         }
     }
+    let widths: Vec<usize> = chars.iter().map(|(c, _)| c.width().unwrap_or(0)).collect();
 
-    if chars.len() <= max_width {
+    if widths.iter().sum::<usize>() <= max_width {
         return vec![line.clone()];
     }
 
@@ -1030,28 +1072,43 @@ pub fn wrap_styled_line(
     let cont_width = max_width - indent;
 
     let mut rows: Vec<&[(char, Style)]> = Vec::new();
-    let mut rest = &chars[..];
+    let mut start = 0;
     loop {
         let width = if rows.is_empty() {
             max_width
         } else {
             cont_width
         };
-        if rest.len() <= width {
+        if widths[start..].iter().sum::<usize>() <= width {
             break;
         }
-        // Prefer breaking after the last space that fits; fall back to a hard
-        // break when a single token is wider than the pane.
-        let break_at = rest[..width + 1]
-            .iter()
-            .rposition(|(c, _)| *c == ' ')
-            .map(|i| i + 1)
-            .unwrap_or(width);
-        rows.push(&rest[..break_at]);
-        rest = &rest[break_at..];
+        // n = how many chars fit in this row (at least one, so we progress).
+        let mut acc = 0;
+        let mut n = 0;
+        for w in &widths[start..] {
+            if acc + w > width {
+                break;
+            }
+            acc += w;
+            n += 1;
+        }
+        let n = n.max(1);
+        let rest = &chars[start..];
+        // Prefer breaking at a space; fall back to a hard break when a single
+        // token is wider than the pane. A space right at the edge ends the
+        // row and is consumed.
+        let (row_end, next_start) = if n < rest.len() && rest[n].0 == ' ' {
+            (n, n + 1)
+        } else if let Some(i) = rest[..n].iter().rposition(|(c, _)| *c == ' ') {
+            (i + 1, i + 1)
+        } else {
+            (n, n)
+        };
+        rows.push(&rest[..row_end]);
+        start += next_start;
     }
-    if !rest.is_empty() {
-        rows.push(rest);
+    if start < chars.len() {
+        rows.push(&chars[start..]);
     }
 
     rows.into_iter()
@@ -1335,9 +1392,24 @@ pub struct App {
     pub recent_count: usize,
     pub table_state: TableState,
     pub should_quit: bool,
-    pub last_error: Option<String>,
-    pub has_refresh_error: bool,
-    pub preserve_error_on_next_refresh: bool,
+    /// Error from the last background refresh. Owned and replaced only by
+    /// refresh outcomes.
+    pub refresh_error: Option<String>,
+    /// Error from a user action (cancel, clear, refusals). Never touched by a
+    /// refresh; cleared on the next keypress or after ACTION_ERROR_TTL.
+    pub action_error: Option<(String, Instant)>,
+    /// Non-error feedback from a user action (kill progress and success).
+    /// Same lifetime rules as `action_error`.
+    pub action_info: Option<(String, Instant)>,
+    /// Where background kill threads report back. None until `run_app` wires it.
+    pub kill_tx: Option<mpsc::Sender<kill::KillOutcome>>,
+    /// Job ids with a kill thread still running.
+    pub kill_in_flight: HashSet<String>,
+    /// Process table used to capture a kill target (injectable for tests).
+    pub proc_table: Box<dyn kill::ProcTable>,
+    pub own_identity: kill::SelfIdentity,
+    /// True until the first refresh response for the current mode arrives.
+    pub loading: bool,
     pub visible_rows: usize,
 
     pub focused_pane: FocusedPane,
@@ -1366,9 +1438,14 @@ impl Default for App {
             recent_count: 0,
             table_state: TableState::default(),
             should_quit: false,
-            last_error: None,
-            has_refresh_error: false,
-            preserve_error_on_next_refresh: false,
+            refresh_error: None,
+            action_error: None,
+            action_info: None,
+            kill_tx: None,
+            kill_in_flight: HashSet::new(),
+            proc_table: Box::new(kill::LiveProcTable),
+            own_identity: kill::SelfIdentity::current(),
+            loading: true,
             visible_rows: 10,
             focused_pane: FocusedPane::Table,
             detail_scroll: 0,
@@ -1385,6 +1462,33 @@ impl Default for App {
             job_workspaces: HashMap::new(),
         }
     }
+}
+
+/// Ask the companion to record a killed job as failed. Runs on the kill
+/// thread. Never touches the companion's state file directly.
+fn run_mark_killed(companion: &Path, target: &kill::KillTarget) -> Result<String, String> {
+    let out = Command::new("node")
+        .arg(companion)
+        .args([
+            "mark-killed",
+            target.job_id.as_str(),
+            "--workspace",
+            target.workspace_path.as_str(),
+            "--json",
+        ])
+        .output()
+        .map_err(|e| format!("failed to execute node: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(stderr.lines().next().unwrap_or("non-zero exit").trim().to_string());
+    }
+    let marked = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v.get("marked").and_then(serde_json::Value::as_bool));
+    Ok(match marked {
+        Some(false) => "job record was already terminal".to_string(),
+        _ => "job record marked failed".to_string(),
+    })
 }
 
 /// Build the companion argument list for cancelling one job.
@@ -1479,6 +1583,52 @@ impl App {
     pub fn toggle_all_workspaces(&mut self) {
         self.all_workspaces = !self.all_workspaces;
         self.clear_job_list();
+        self.loading = true;
+    }
+
+    /// The workspace root as a real path, or None while it is still the empty
+    /// or "." placeholder used before the companion reports one.
+    pub fn known_workspace_root(&self) -> Option<&str> {
+        let root = self.workspace_root.trim();
+        if root.is_empty() || root == "." {
+            None
+        } else {
+            Some(self.workspace_root.as_str())
+        }
+    }
+
+    pub fn set_action_error(&mut self, msg: String) {
+        self.action_error = Some((msg, Instant::now()));
+    }
+
+    pub fn clear_action_error(&mut self) {
+        self.action_error = None;
+    }
+
+    pub fn set_action_info(&mut self, msg: String) {
+        self.action_info = Some((msg, Instant::now()));
+    }
+
+    pub fn action_info_text(&self) -> Option<&str> {
+        self.action_info.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    pub fn action_error_text(&self) -> Option<&str> {
+        self.action_error.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    /// Drop the action error once it is older than ACTION_ERROR_TTL.
+    pub fn expire_action_error(&mut self, now: Instant) {
+        if let Some((_, at)) = &self.action_info {
+            if now.saturating_duration_since(*at) >= ACTION_ERROR_TTL {
+                self.action_info = None;
+            }
+        }
+        if let Some((_, at)) = &self.action_error {
+            if now.saturating_duration_since(*at) >= ACTION_ERROR_TTL {
+                self.action_error = None;
+            }
+        }
     }
 
     pub fn selected_job(&self) -> Option<&JobItem> {
@@ -1595,12 +1745,8 @@ impl App {
                     .count();
                 self.recent_count = jobs.len().saturating_sub(self.running_count);
                 self.all_jobs = jobs;
-                self.has_refresh_error = false;
-                if self.preserve_error_on_next_refresh {
-                    self.preserve_error_on_next_refresh = false;
-                } else {
-                    self.last_error = None;
-                }
+                self.refresh_error = None;
+                self.loading = false;
                 self.apply_filter();
             }
             Ok(RefreshPayload::SingleWorkspace {
@@ -1615,19 +1761,13 @@ impl App {
                 self.all_jobs = all_jobs;
                 self.job_workspaces.clear();
                 self.merge_descendant_jobs(loaded_jobs, &loaded_ws);
-                self.has_refresh_error = false;
-                if self.preserve_error_on_next_refresh {
-                    self.preserve_error_on_next_refresh = false;
-                } else {
-                    self.last_error = None;
-                }
-                self.apply_filter();
+                self.refresh_error = None;
+                self.loading = false;
             }
             Err(err) => {
                 self.clear_job_list();
-                self.last_error = Some(err);
-                self.has_refresh_error = true;
-                self.preserve_error_on_next_refresh = false;
+                self.refresh_error = Some(err);
+                self.loading = false;
             }
         }
     }
@@ -1646,33 +1786,35 @@ impl App {
         // Base workspace info for jobs already present from single-workspace fetch.
         // Keep the known workspace_root path if the disk state.json is a legacy
         // record lacking `workspacePath` (so loaded_ws has path: None).
+        let root = self.known_workspace_root().map(str::to_string);
         for job in &self.all_jobs {
             match loaded_ws.get(&job.id) {
                 Some(info) if info.path.is_some() => {
                     self.job_workspaces.insert(job.id.clone(), info.clone());
                 }
-                Some(info) if self.workspace_root.is_empty() => {
+                Some(info) if root.is_none() => {
                     self.job_workspaces.insert(job.id.clone(), info.clone());
                 }
-                _ if !self.workspace_root.is_empty() => {
-                    self.job_workspaces.insert(
-                        job.id.clone(),
-                        WorkspaceInfo {
-                            label: format_workspace_label(Some(&self.workspace_root), ""),
-                            path: Some(self.workspace_root.clone()),
-                        },
-                    );
+                _ => {
+                    if let Some(root) = &root {
+                        self.job_workspaces.insert(
+                            job.id.clone(),
+                            WorkspaceInfo {
+                                label: format_workspace_label(Some(root), ""),
+                                path: Some(root.clone()),
+                            },
+                        );
+                    }
                 }
-                _ => {}
             }
         }
 
         // Include jobs from any workspace whose recorded path is a descendant of workspace_root
-        if !self.workspace_root.is_empty() {
+        if let Some(root) = &root {
             for job in loaded_jobs {
                 if let Some(ws_info) = loaded_ws.get(&job.id) {
                     if let Some(ws_path) = ws_info.path.as_deref() {
-                        if is_descendant_workspace(&self.workspace_root, ws_path)
+                        if is_descendant_workspace(root, ws_path)
                             && !self.all_jobs.iter().any(|j| j.id == job.id)
                         {
                             self.job_workspaces.insert(job.id.clone(), ws_info.clone());
@@ -1718,13 +1860,9 @@ impl App {
                 } else {
                     distinct.insert(info.label.as_str());
                 }
-            } else if !self.workspace_root.is_empty() {
-                let trimmed = self.workspace_root.trim_end_matches('/');
-                let p = if trimmed.is_empty() {
-                    self.workspace_root.as_str()
-                } else {
-                    trimmed
-                };
+            } else if let Some(root) = self.known_workspace_root() {
+                let trimmed = root.trim_end_matches('/');
+                let p = if trimmed.is_empty() { root } else { trimmed };
                 distinct.insert(p);
             } else {
                 distinct.insert("-");
@@ -1740,58 +1878,143 @@ impl App {
         };
 
         if job.status_category != StatusCategory::Active {
-            self.last_error = Some(format!("Job {} is not active ({})", job.id, job.status));
-            self.has_refresh_error = false;
+            self.set_action_error(format!("Job {} is not active ({})", job.id, job.status));
             return;
         }
 
         // Companion's resolveCancelableJob only matches jobs with status === "running".
         if !job.status.trim().eq_ignore_ascii_case("running") {
-            self.last_error = Some(format!(
+            self.set_action_error(format!(
                 "Cannot cancel job {} in '{}' status (companion only cancels 'running' jobs)",
                 job.id, job.status
             ));
-            self.has_refresh_error = false;
             return;
         }
 
         // Pass `--workspace <path>` whenever the job's workspace path is known
         // (both in all-workspaces mode and for worktree jobs merged into the
         // single-workspace view).
+        let fallback_root = if self.all_workspaces {
+            None
+        } else {
+            self.known_workspace_root().map(str::to_string)
+        };
         let workspace = match self.job_workspaces.get(&job.id) {
             Some(info) => match &info.path {
                 Some(p) => Some(p.clone()),
-                None if !self.all_workspaces
-                    && !self.workspace_root.is_empty()
-                    && self.workspace_root != "." =>
-                {
-                    Some(self.workspace_root.clone())
-                }
+                None if fallback_root.is_some() => fallback_root,
                 None => {
-                    self.last_error = Some(format!(
+                    let msg = format!(
                         "Cannot cancel: no workspace path recorded for this job ({})",
                         info.label
-                    ));
-                    self.has_refresh_error = false;
+                    );
+                    self.set_action_error(msg);
                     return;
                 }
             },
-            None => {
-                if !self.all_workspaces
-                    && !self.workspace_root.is_empty()
-                    && self.workspace_root != "."
-                {
-                    Some(self.workspace_root.clone())
-                } else {
-                    None
-                }
-            }
+            None => fallback_root,
         };
 
         self.input_mode = InputMode::ConfirmCancel {
             job_id: job.id,
             workspace,
         };
+    }
+
+    /// Workspace path for a job, for companion commands that need one. Same
+    /// resolution order as cancel, but an unknown workspace is a refusal.
+    fn workspace_path_for(&self, job_id: &str) -> Result<String, String> {
+        let fallback = if self.all_workspaces {
+            None
+        } else {
+            self.known_workspace_root().map(str::to_string)
+        };
+        match self.job_workspaces.get(job_id) {
+            Some(info) => match &info.path {
+                Some(p) => Ok(p.clone()),
+                None => fallback.ok_or_else(|| {
+                    format!("no workspace path recorded for this job ({})", info.label)
+                }),
+            },
+            None => fallback.ok_or_else(|| "no workspace path known for this job".to_string()),
+        }
+    }
+
+    /// `K`: capture an immutable kill target from the selected job and open
+    /// the confirm dialog. Every refusal is reported through `action_error`
+    /// and no dialog opens.
+    pub fn request_kill_selected(&mut self) {
+        let job = match self.selected_job() {
+            Some(j) => j.clone(),
+            None => return,
+        };
+        let workspace = match self.workspace_path_for(&job.id) {
+            Ok(w) => w,
+            Err(e) => {
+                self.set_action_error(format!("Cannot kill job {}: {e}", job.id));
+                return;
+            }
+        };
+        if self.kill_in_flight.contains(&job.id) {
+            self.set_action_error(format!("A kill of job {} is already in progress", job.id));
+            return;
+        }
+        match kill::capture_target(
+            self.proc_table.as_ref(),
+            &self.own_identity,
+            &job.id,
+            &job.status,
+            &workspace,
+            job.pid,
+            job.pid_start_time.as_deref(),
+        ) {
+            Ok(target) => self.input_mode = InputMode::ConfirmKill { target },
+            Err(msg) => self.set_action_error(msg),
+        }
+    }
+
+    /// Confirmed kill: run SIGTERM, escalation and the record update on a
+    /// background thread. Acts only on the captured `target`.
+    pub fn start_kill(&mut self, target: kill::KillTarget) {
+        let Some(tx) = self.kill_tx.clone() else {
+            self.set_action_error("kill is unavailable (no outcome channel)".to_string());
+            return;
+        };
+        if !self.kill_in_flight.insert(target.job_id.clone()) {
+            self.set_action_error(format!("A kill of job {} is already in progress", target.job_id));
+            return;
+        }
+        self.set_action_info(format!(
+            "Killing job {} (pid {}), SIGKILL after {}s if needed...",
+            target.job_id,
+            target.pid,
+            kill::KILL_GRACE.as_secs()
+        ));
+        let companion = self.companion_path.clone();
+        let own = self.own_identity;
+        std::thread::spawn(move || {
+            let outcome = kill::execute_kill(
+                &kill::LiveProcTable,
+                &kill::LibcSignaler,
+                &target,
+                &own,
+                kill::KILL_GRACE,
+                &std::thread::sleep,
+                &|t| run_mark_killed(&companion, t),
+            );
+            let _ = tx.send(outcome);
+        });
+    }
+
+    /// Fold a finished kill into the UI. Errors go to `action_error` (which a
+    /// refresh never touches); success goes to `action_info`.
+    pub fn apply_kill_outcome(&mut self, outcome: kill::KillOutcome) {
+        self.kill_in_flight.remove(&outcome.job_id);
+        self.action_info = None;
+        match outcome.severity {
+            kill::Severity::Info => self.set_action_info(outcome.message),
+            kill::Severity::Error => self.set_action_error(outcome.message),
+        }
     }
 
     pub fn execute_cancel_no_refresh(&mut self, job_id: &str, workspace: Option<&str>) {
@@ -1803,19 +2026,13 @@ impl App {
             Ok(out) => {
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr);
-                    self.last_error = Some(format!("cancel failed: {}", stderr.trim()));
-                    self.has_refresh_error = false;
-                    self.preserve_error_on_next_refresh = true;
+                    self.set_action_error(format!("cancel failed: {}", stderr.trim()));
                 } else {
-                    self.last_error = None;
-                    self.has_refresh_error = false;
-                    self.preserve_error_on_next_refresh = false;
+                    self.clear_action_error();
                 }
             }
             Err(e) => {
-                self.last_error = Some(format!("failed to execute node: {e}"));
-                self.has_refresh_error = false;
-                self.preserve_error_on_next_refresh = true;
+                self.set_action_error(format!("failed to execute node: {e}"));
             }
         }
     }
@@ -1836,7 +2053,7 @@ impl App {
         let mut target_paths = Vec::new();
         let mut skipped_workspaces = Vec::new();
         for info in self.job_workspaces.values() {
-            if let Some(ref p) = info.path {
+            if let Some(p) = info.path.as_ref().filter(|p| !p.is_empty() && p.as_str() != ".") {
                 target_paths.push(p.clone());
             } else {
                 skipped_workspaces.push(info.label.clone());
@@ -1905,12 +2122,10 @@ impl App {
             }
         }
 
-        if !errors.is_empty() {
-            self.last_error = Some(errors.join("; "));
-            self.has_refresh_error = false;
-            self.preserve_error_on_next_refresh = false;
-        } else if !self.has_refresh_error {
-            self.last_error = None;
+        if errors.is_empty() {
+            self.clear_action_error();
+        } else {
+            self.set_action_error(errors.join("; "));
         }
 
         if total_cleared == 0 && !errors.is_empty() {
@@ -1920,11 +2135,14 @@ impl App {
         self.input_mode = InputMode::ConfirmClear {
             count: total_cleared,
             targets: succeeded_targets,
+            dry_run_errors: errors,
         };
     }
 
-    pub fn execute_clear_no_refresh(&mut self, targets: &[String]) {
-        let mut errors = Vec::new();
+    /// Run the confirmed clear. dry_run_errors are the problems found while
+    /// planning it; they are reported together with any execution errors.
+    pub fn execute_clear_no_refresh(&mut self, targets: &[String], dry_run_errors: &[String]) {
+        let mut errors: Vec<String> = dry_run_errors.to_vec();
 
         for path in targets {
             let output = Command::new("node")
@@ -1948,18 +2166,15 @@ impl App {
             }
         }
 
-        if !errors.is_empty() {
-            self.last_error = Some(errors.join("; "));
-            self.has_refresh_error = false;
-            self.preserve_error_on_next_refresh = true;
-        } else if !self.has_refresh_error {
-            self.last_error = None;
-            self.preserve_error_on_next_refresh = false;
+        if errors.is_empty() {
+            self.clear_action_error();
+        } else {
+            self.set_action_error(errors.join("; "));
         }
     }
 
-    pub fn execute_clear(&mut self, targets: &[String]) {
-        self.execute_clear_no_refresh(targets);
+    pub fn execute_clear(&mut self, targets: &[String], dry_run_errors: &[String]) {
+        self.execute_clear_no_refresh(targets, dry_run_errors);
         self.refresh();
     }
 
@@ -2074,7 +2289,13 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    let footer_height = if app.input_mode != InputMode::Normal {
+    let footer_height = if matches!(app.input_mode, InputMode::ConfirmKill { .. }) {
+        if area.height >= 10 {
+            2
+        } else {
+            1
+        }
+    } else if app.input_mode != InputMode::Normal {
         1
     } else if area.height >= 12 {
         2
@@ -2130,16 +2351,23 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
     }
 
     header_spans.push(Span::raw("  |  "));
-    header_spans.push(Span::styled(
-        format!("{} running", app.running_count),
-        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-    ));
-    header_spans.push(Span::raw(", "));
-    header_spans.push(Span::styled(
-        format!("{} recent", app.recent_count),
-        Style::default().fg(OK).add_modifier(Modifier::BOLD),
-    ));
-    header_spans.push(Span::raw(format!(" ({} total)", app.all_jobs.len())));
+    if app.loading {
+        header_spans.push(Span::styled(
+            "Loading\u{2026}",
+            Style::default().fg(DIM).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        header_spans.push(Span::styled(
+            format!("{} running", app.running_count),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        ));
+        header_spans.push(Span::raw(", "));
+        header_spans.push(Span::styled(
+            format!("{} recent", app.recent_count),
+            Style::default().fg(OK).add_modifier(Modifier::BOLD),
+        ));
+        header_spans.push(Span::raw(format!(" ({} total)", app.all_jobs.len())));
+    }
 
     if !app.filter_query.is_empty() {
         header_spans.push(Span::raw("  |  "));
@@ -2157,12 +2385,23 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
         ));
     }
 
-    if let Some(err) = &app.last_error {
+    if let Some(err) = &app.refresh_error {
         header_spans.push(Span::raw("  |  "));
         header_spans.push(Span::styled(
             format!("Error: {err}"),
             Style::default().fg(ERROR),
         ));
+    }
+    if let Some(err) = app.action_error_text() {
+        header_spans.push(Span::raw("  |  "));
+        header_spans.push(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(ERROR),
+        ));
+    }
+    if let Some(info) = app.action_info_text() {
+        header_spans.push(Span::raw("  |  "));
+        header_spans.push(Span::styled(info.to_string(), Style::default().fg(OK)));
     }
 
     let header_block = Block::default()
@@ -2184,7 +2423,9 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
             .border_type(BorderType::Rounded)
             .border_style(table_border_style)
             .title(" Jobs ");
-        let empty_message = if !app.filter_query.is_empty() {
+        let empty_message = if app.loading {
+            "Loading\u{2026}".to_string()
+        } else if !app.filter_query.is_empty() {
             format!("No jobs match filter \"{}\".", app.filter_query)
         } else if app.all_workspaces {
             "No OpenCode jobs found across workspaces.".to_string()
@@ -2431,6 +2672,34 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
                 Paragraph::new(Line::from(prompt_spans)).style(Style::default().bg(BG_DARK));
             frame.render_widget(prompt_paragraph, footer_area);
         }
+        InputMode::ConfirmKill { target } => {
+            let bold_err = Style::default().fg(ERROR).add_modifier(Modifier::BOLD);
+            let bold_fg = Style::default().fg(FG).add_modifier(Modifier::BOLD);
+            let lines = if footer_height >= 2 {
+                vec![
+                    Line::from(vec![
+                        Span::styled(" Kill job ", bold_err),
+                        Span::styled(target.job_id.as_str(), bold_fg),
+                        Span::styled(format!(" [{}] pid {}", target.status, target.pid), bold_fg),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" ws {} ", target.workspace_path),
+                            Style::default().fg(DIM),
+                        ),
+                        Span::styled("[y: kill process tree, n/Esc: abort] ", Style::default().fg(WARN)),
+                    ]),
+                ]
+            } else {
+                vec![Line::from(vec![
+                    Span::styled(" Kill ", bold_err),
+                    Span::styled(format!("{} pid {}", target.job_id, target.pid), bold_fg),
+                    Span::styled("? [y/n] ", Style::default().fg(WARN)),
+                ])]
+            };
+            let prompt_paragraph = Paragraph::new(lines).style(Style::default().bg(BG_DARK));
+            frame.render_widget(prompt_paragraph, footer_area);
+        }
         InputMode::ConfirmClear { count, .. } => {
             let prompt_spans = vec![
                 Span::styled(
@@ -2497,6 +2766,11 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
                 ),
                 Span::raw(": clear  "),
                 Span::styled(
+                    "K",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(": kill  "),
+                Span::styled(
                     "a",
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
@@ -2557,6 +2831,10 @@ impl App {
     }
 
     pub fn handle_key_event(&mut self, key: KeyEvent) -> KeyAction {
+        // Any user action dismisses the previous action error; handlers below
+        // may set a fresh one.
+        self.clear_action_error();
+        self.action_info = None;
         match self.input_mode {
             InputMode::Filter => match key.code {
                 KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char('\r') => {
@@ -2609,11 +2887,24 @@ impl App {
                     KeyAction::None
                 }
             }
-            InputMode::ConfirmClear { ref targets, .. } => {
-                let targets = targets.clone();
+            InputMode::ConfirmKill { ref target } => {
+                let target = target.clone();
                 self.input_mode = InputMode::Normal;
                 if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
-                    self.execute_clear_no_refresh(&targets);
+                    self.start_kill(target);
+                }
+                KeyAction::None
+            }
+            InputMode::ConfirmClear {
+                ref targets,
+                ref dry_run_errors,
+                ..
+            } => {
+                let targets = targets.clone();
+                let dry_run_errors = dry_run_errors.clone();
+                self.input_mode = InputMode::Normal;
+                if key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y') {
+                    self.execute_clear_no_refresh(&targets, &dry_run_errors);
                     KeyAction::RefreshNow
                 } else {
                     KeyAction::None
@@ -2634,6 +2925,10 @@ impl App {
                 }
                 KeyCode::Char('X') => {
                     self.request_clear();
+                    KeyAction::None
+                }
+                KeyCode::Char('K') => {
+                    self.request_kill_selected();
                     KeyAction::None
                 }
                 KeyCode::Char('a') => {
@@ -2721,30 +3016,103 @@ fn spawn_refresh(
     });
 }
 
+/// Single-flight refresh bookkeeping. At most one refresh thread runs at a
+/// time; requests that arrive meanwhile are coalesced into one follow-up.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RefreshScheduler {
+    pub generation: u64,
+    pub in_flight: bool,
+    pub pending: bool,
+}
+
+/// What to do with a refresh response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseDecision {
+    /// Apply the response to the app (it is current and nothing newer is queued).
+    pub apply: bool,
+    /// Spawn a follow-up refresh now, with the scheduler's new generation.
+    pub start_next: bool,
+}
+
+impl RefreshScheduler {
+    /// Ask for a refresh. Returns true when the caller should spawn a thread
+    /// for the (new) current generation now.
+    pub fn request(&mut self) -> bool {
+        if self.in_flight {
+            self.pending = true;
+            false
+        } else {
+            self.generation += 1;
+            self.in_flight = true;
+            true
+        }
+    }
+
+    /// Record that the in-flight refresh returned.
+    pub fn on_response(&mut self, response_generation: u64) -> ResponseDecision {
+        self.in_flight = false;
+        let current = response_generation == self.generation;
+        if self.pending {
+            self.pending = false;
+            self.generation += 1;
+            self.in_flight = true;
+            ResponseDecision {
+                apply: false,
+                start_next: true,
+            }
+        } else {
+            ResponseDecision {
+                apply: current,
+                start_next: false,
+            }
+        }
+    }
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     mut app: App,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let refresh_interval = Duration::from_secs(3);
     let (tx, rx) = mpsc::channel::<RefreshResponse>();
-    let mut generation: u64 = 1;
-    let mut refresh_in_flight = true;
+    let (kill_tx, kill_rx) = mpsc::channel::<kill::KillOutcome>();
+    app.kill_tx = Some(kill_tx);
+    let mut sched = RefreshScheduler::default();
     let mut last_refresh = Instant::now();
-    spawn_refresh(&app.companion_path, app.refresh_mode(), generation, &tx);
+    if sched.request() {
+        spawn_refresh(&app.companion_path, app.refresh_mode(), sched.generation, &tx);
+    }
 
     loop {
         while let Ok(msg) = rx.try_recv() {
-            if msg.generation == generation && msg.mode == app.refresh_mode() {
-                refresh_in_flight = false;
+            let decision = sched.on_response(msg.generation);
+            if decision.apply && msg.mode == app.refresh_mode() {
                 last_refresh = Instant::now();
                 app.apply_refresh_outcome(msg.outcome);
             }
+            if decision.start_next {
+                last_refresh = Instant::now();
+                spawn_refresh(&app.companion_path, app.refresh_mode(), sched.generation, &tx);
+            }
         }
+        let mut kill_finished = false;
+        while let Ok(outcome) = kill_rx.try_recv() {
+            app.apply_kill_outcome(outcome);
+            kill_finished = true;
+        }
+        if kill_finished {
+            last_refresh = Instant::now();
+            if sched.request() {
+                spawn_refresh(&app.companion_path, app.refresh_mode(), sched.generation, &tx);
+            }
+        }
+        app.expire_action_error(Instant::now());
 
         terminal.draw(|f| render_ui(f, &mut app))?;
 
         let time_until_refresh = refresh_interval.saturating_sub(last_refresh.elapsed());
-        let poll_timeout = time_until_refresh.min(Duration::from_millis(100));
+        let cap = if sched.in_flight { 50 } else { 100 };
+        let poll_timeout = time_until_refresh.min(Duration::from_millis(cap));
 
         if event::poll(poll_timeout)? {
             if let Event::Key(key) = event::read()? {
@@ -2752,10 +3120,15 @@ fn run_app(
                     match app.handle_key_event(key) {
                         KeyAction::Quit => break,
                         KeyAction::RefreshNow => {
-                            generation += 1;
-                            refresh_in_flight = true;
                             last_refresh = Instant::now();
-                            spawn_refresh(&app.companion_path, app.refresh_mode(), generation, &tx);
+                            if sched.request() {
+                                spawn_refresh(
+                                    &app.companion_path,
+                                    app.refresh_mode(),
+                                    sched.generation,
+                                    &tx,
+                                );
+                            }
                         }
                         KeyAction::None => {}
                     }
@@ -2763,11 +3136,11 @@ fn run_app(
             }
         }
 
-        if !refresh_in_flight && last_refresh.elapsed() >= refresh_interval {
-            generation += 1;
-            refresh_in_flight = true;
+        if !sched.in_flight && last_refresh.elapsed() >= refresh_interval {
             last_refresh = Instant::now();
-            spawn_refresh(&app.companion_path, app.refresh_mode(), generation, &tx);
+            if sched.request() {
+                spawn_refresh(&app.companion_path, app.refresh_mode(), sched.generation, &tx);
+            }
         }
 
         if app.should_quit {
@@ -2883,6 +3256,8 @@ mod tests {
             error_message: None,
             agent_output: None,
             log_file: Some("/tmp/task-123.log".to_string()),
+            pid: Some(4242),
+            pid_start_time: Some(serde_json::json!("987")),
         };
 
         let item = JobItem::from_raw(raw);
@@ -3328,8 +3703,8 @@ mod tests {
 
             app.request_cancel_selected();
             assert_eq!(app.input_mode, InputMode::Normal);
-            assert!(app.last_error.is_some());
-            let err = app.last_error.as_ref().unwrap();
+            assert!(app.action_error.is_some());
+            let err = app.action_error_text().unwrap();
             assert!(err.contains("not active"));
         }
     }
@@ -3378,7 +3753,7 @@ mod tests {
 
         app.request_cancel_selected();
 
-        assert_eq!(app.last_error, None, "a foreign job must not be refused");
+        assert_eq!(app.action_error_text(), None, "a foreign job must not be refused");
         assert_eq!(
             app.input_mode,
             InputMode::ConfirmCancel {
@@ -3424,7 +3799,7 @@ mod tests {
         app.request_cancel_selected();
 
         assert_eq!(app.input_mode, InputMode::Normal);
-        let err = app.last_error.as_ref().expect("an unlocatable job must be refused");
+        let err = app.action_error_text().expect("an unlocatable job must be refused");
         assert!(err.contains("workspace"), "error should name the problem: {err}");
     }
 
@@ -3530,6 +3905,7 @@ mod tests {
                 input_mode: InputMode::ConfirmClear {
                     count: 4,
                     targets: vec!["/repo".to_string()],
+                    dry_run_errors: Vec::new(),
                 },
                 ..Default::default()
             };
@@ -3806,12 +4182,16 @@ if (args.includes("--json")) {
             InputMode::ConfirmClear {
                 count: 3,
                 targets: vec!["/repo1".to_string(), "/repo2".to_string()],
+                dry_run_errors: vec![
+                    "skipped workspace(s) without path (cannot be targeted): hash-no-path"
+                        .to_string()
+                ],
             }
         );
 
         // Missing path must be reported in error line
-        assert!(app.last_error.is_some());
-        let err = app.last_error.as_ref().unwrap();
+        assert!(app.action_error.is_some());
+        let err = app.action_error_text().unwrap();
         assert!(err.contains("hash-no-path"));
         assert!(err.contains("cannot be targeted"));
 
@@ -3868,6 +4248,7 @@ console.log(JSON.stringify({{ cleared: ws === "/root/wt" ? ["job-a", "job-b"] : 
             InputMode::ConfirmClear {
                 count: 2,
                 targets: vec!["/root/wt".to_string()],
+                dry_run_errors: Vec::new(),
             }
         );
 
@@ -3875,7 +4256,7 @@ console.log(JSON.stringify({{ cleared: ws === "/root/wt" ? ["job-a", "job-b"] : 
             InputMode::ConfirmClear { targets, .. } => targets.clone(),
             _ => panic!("expected ConfirmClear"),
         };
-        app.execute_clear(&targets);
+        app.execute_clear(&targets, &[]);
         let calls = std::fs::read_to_string(&log_path).unwrap();
         assert!(calls.contains("clear --workspace /root/wt --json"));
 
@@ -3932,11 +4313,11 @@ console.log(JSON.stringify({ cleared: [] }));
             ..Default::default()
         };
 
-        app.execute_clear(&["/fail".to_string(), "/ok".to_string()]);
+        app.execute_clear(&["/fail".to_string(), "/ok".to_string()], &[]);
 
         // Failure on /fail should not abort execution on /ok
-        assert!(app.last_error.is_some());
-        let err = app.last_error.as_ref().unwrap();
+        assert!(app.action_error.is_some());
+        let err = app.action_error_text().unwrap();
         assert!(err.contains("clear failed for /fail"));
         assert!(err.contains("simulated clear failure"));
 
@@ -3988,8 +4369,8 @@ process.exit(1);
         assert_eq!(app.input_mode, InputMode::Normal);
 
         // Error must be recorded
-        assert!(app.last_error.is_some());
-        let err = app.last_error.as_ref().unwrap();
+        assert!(app.action_error.is_some());
+        let err = app.action_error_text().unwrap();
         assert!(err.contains("clear dry-run failed for /repo1"));
         assert!(err.contains("clear dry-run failed for /repo2"));
         assert!(err.contains("simulated dry-run failure"));
@@ -4034,9 +4415,10 @@ console.log(JSON.stringify({ cleared: [] }));
             InputMode::ConfirmClear {
                 count: 0,
                 targets: Vec::new(),
+                dry_run_errors: Vec::new(),
             }
         );
-        assert_eq!(app.last_error, None);
+        assert_eq!(app.action_error_text(), None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -4173,6 +4555,8 @@ console.log(JSON.stringify({ cleared: [] }));
             error_message: None,
             agent_output: None,
             log_file: None,
+            pid: None,
+            pid_start_time: None,
         };
 
         let item = JobItem::from_raw_at(raw, 0);
@@ -4499,6 +4883,7 @@ if (ws === "/fail") {{
             InputMode::ConfirmClear {
                 count: 1,
                 targets: vec!["/ok".to_string()],
+                dry_run_errors: vec!["clear dry-run failed for /fail: dry-run fail".to_string()],
             }
         );
 
@@ -4565,18 +4950,11 @@ if (ws === "/fail") {{
         assert!(app.all_jobs.is_empty());
         assert!(app.job_workspaces.is_empty());
         assert_eq!(app.running_count, 0);
-        assert!(app.has_refresh_error);
-        assert_eq!(
-            app.last_error.as_deref(),
-            Some("companion failed: boom")
-        );
+        assert_eq!(app.refresh_error.as_deref(), Some("companion failed: boom"));
 
         // 3. A subsequent clear dry-run (now over 0 targets) must not wipe the refresh error
         app.request_clear();
-        assert_eq!(
-            app.last_error.as_deref(),
-            Some("companion failed: boom")
-        );
+        assert_eq!(app.refresh_error.as_deref(), Some("companion failed: boom"));
     }
 
     #[test]
@@ -4616,12 +4994,12 @@ if (ws === "/fail") {{
         assert!(wrapped.len() >= 4);
         for line in &wrapped {
             assert!(
-                line.chars().count() <= 4,
+                line.width() <= 4,
                 "wrapped line exceeded width: {line:?}"
             );
         }
-        assert_eq!(wrapped[0], "🦀🦀🦀🦀");
-        assert_eq!(wrapped[1], "🦀");
+        assert_eq!(wrapped[0], "🦀🦀");
+        assert_eq!(wrapped[1], "🦀🦀");
 
         assert_eq!(wrap_text("héllo\nwörld", 0), vec!["héllo", "wörld"]);
     }
@@ -4696,7 +5074,7 @@ if (ws === "/fail") {{
         app.table_state.select(Some(0));
 
         app.request_cancel_selected();
-        assert_eq!(app.last_error, None);
+        assert_eq!(app.action_error_text(), None);
         assert_eq!(
             app.input_mode,
             InputMode::ConfirmCancel {
@@ -4724,7 +5102,7 @@ if (ws === "/fail") {{
 
             app.request_cancel_selected();
             assert_eq!(app.input_mode, InputMode::Normal);
-            let err = app.last_error.as_ref().expect("non-running job must be refused");
+            let err = app.action_error_text().expect("non-running job must be refused");
             assert!(
                 err.contains("running"),
                 "expected clear message mentioning 'running', got: {err}"
@@ -4752,21 +5130,20 @@ if (ws === "/fail") {{
         };
 
         app.execute_cancel_no_refresh("job-1", Some("/repo"));
-        assert!(app.last_error.as_deref().unwrap().contains("cancel boom"));
+        assert!(app.action_error_text().unwrap().contains("cancel boom"));
 
-        // Immediate refresh succeeds: error must still be preserved
-        app.apply_refresh_outcome(Ok(RefreshPayload::AllWorkspaces {
-            jobs: Vec::new(),
-            workspaces: HashMap::new(),
-        }));
-        assert!(app.last_error.as_deref().unwrap().contains("cancel boom"));
+        // Any number of refreshes must leave the action error alone
+        for _ in 0..3 {
+            app.apply_refresh_outcome(Ok(RefreshPayload::AllWorkspaces {
+                jobs: Vec::new(),
+                workspaces: HashMap::new(),
+            }));
+            assert!(app.action_error_text().unwrap().contains("cancel boom"));
+        }
 
-        // Subsequent periodic refresh clears it
-        app.apply_refresh_outcome(Ok(RefreshPayload::AllWorkspaces {
-            jobs: Vec::new(),
-            workspaces: HashMap::new(),
-        }));
-        assert_eq!(app.last_error, None);
+        // The next user action dismisses it
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.action_error_text(), None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -5003,5 +5380,462 @@ if (ws === "/fail") {{
                 args: "arg".to_string(),
             }
         );
+    }
+
+    fn refresh_ok_all() -> Result<RefreshPayload, String> {
+        Ok(RefreshPayload::AllWorkspaces {
+            jobs: Vec::new(),
+            workspaces: HashMap::new(),
+        })
+    }
+
+    #[test]
+    fn test_action_error_survives_refresh_and_refresh_error_is_separate() {
+        let mut app = App::default();
+        app.set_action_error("clear failed".to_string());
+        app.apply_refresh_outcome(refresh_ok_all());
+        assert_eq!(app.action_error_text(), Some("clear failed"));
+        assert_eq!(app.refresh_error, None);
+
+        app.apply_refresh_outcome(Err("boom".to_string()));
+        assert_eq!(app.action_error_text(), Some("clear failed"));
+        assert_eq!(app.refresh_error.as_deref(), Some("boom"));
+
+        // A good refresh clears only the refresh error.
+        app.apply_refresh_outcome(refresh_ok_all());
+        assert_eq!(app.refresh_error, None);
+        assert_eq!(app.action_error_text(), Some("clear failed"));
+
+        // Next keypress dismisses the action error.
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(app.action_error_text(), None);
+    }
+
+    #[test]
+    fn test_action_error_expires_after_ttl() {
+        let mut app = App::default();
+        app.set_action_error("x".to_string());
+        let set_at = app.action_error.as_ref().unwrap().1;
+        app.expire_action_error(set_at + ACTION_ERROR_TTL - Duration::from_millis(1));
+        assert!(app.action_error.is_some());
+        app.expire_action_error(set_at + ACTION_ERROR_TTL);
+        assert!(app.action_error.is_none());
+    }
+
+    #[test]
+    fn test_refusal_errors_survive_refresh() {
+        let mut app = App {
+            all_jobs: vec![JobItem {
+                id: "job-done".to_string(),
+                status: "completed".to_string(),
+                status_category: StatusCategory::Completed,
+                ..running_job("job-done")
+            }],
+            ..Default::default()
+        };
+        app.apply_filter();
+        app.request_cancel_selected();
+        assert!(app.action_error.is_some());
+        app.apply_refresh_outcome(refresh_ok_all());
+        assert!(app.action_error.is_some());
+    }
+
+    #[test]
+    fn test_loading_state_until_first_refresh() {
+        let mut app = App::default();
+        assert!(app.loading);
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_ui(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Loading"));
+        assert!(!text.contains("No OpenCode jobs found"));
+        assert!(!text.contains("0 running"));
+
+        app.apply_refresh_outcome(refresh_ok_all());
+        assert!(!app.loading);
+        terminal.draw(|f| render_ui(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("No OpenCode jobs found"));
+        assert!(text.contains("0 running"));
+
+        // Toggling the mode goes back to loading; a refresh error ends it too.
+        app.toggle_all_workspaces();
+        assert!(app.loading);
+        app.apply_refresh_outcome(Err("nope".to_string()));
+        assert!(!app.loading);
+    }
+
+    #[test]
+    fn test_known_workspace_root() {
+        let mut app = App::default();
+        assert_eq!(app.known_workspace_root(), None);
+        app.workspace_root = String::new();
+        assert_eq!(app.known_workspace_root(), None);
+        app.workspace_root = "  ".to_string();
+        assert_eq!(app.known_workspace_root(), None);
+        app.workspace_root = "/repo".to_string();
+        assert_eq!(app.known_workspace_root(), Some("/repo"));
+    }
+
+    #[test]
+    fn test_merge_ignores_dot_sentinel_workspace_root() {
+        let mut app = App {
+            workspace_root: ".".to_string(),
+            all_jobs: vec![running_job("job-1")],
+            ..Default::default()
+        };
+        app.merge_descendant_jobs(Vec::new(), &HashMap::new());
+        assert!(!app.job_workspaces.contains_key("job-1"));
+        app.table_state.select(Some(0));
+        app.request_cancel_selected();
+        assert_eq!(
+            app.input_mode,
+            InputMode::ConfirmCancel {
+                job_id: "job-1".to_string(),
+                workspace: None
+            }
+        );
+    }
+
+    #[test]
+    fn test_wrap_text_cjk_and_emoji_respect_display_width() {
+        let samples = [
+            "日本語テスト文字列です 日本語 テスト",
+            "🦀🦀🦀🦀🦀🦀 crab 🦀 ok",
+            "ＡＢＣＤＥＦ fullwidth",
+            "a日b本c語d",
+        ];
+        for text in samples {
+            for width in 1..=12usize {
+                let wrapped = wrap_text(text, width);
+                assert!(!wrapped.is_empty());
+                if width >= 2 {
+                    for row in &wrapped {
+                        assert!(row.width() <= width, "{row:?} wider than {width}");
+                    }
+                }
+                let joined: String = wrapped.concat().split_whitespace().collect();
+                let orig: String = text.split_whitespace().collect();
+                assert_eq!(joined, orig, "content lost at width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrap_styled_line_cjk_width_and_boundary_space() {
+        let style = Style::default();
+        let cjk = Line::from(vec![Span::styled("日本語テスト文字列です日本語".to_string(), style)]);
+        for width in 4..=9usize {
+            for row in wrap_styled_line(&cjk, width, 2) {
+                let w: usize = row.spans.iter().map(|s| s.content.width()).sum();
+                assert!(w <= width, "row width {w} > {width}");
+            }
+        }
+        // width-1 pane must terminate even with wide chars.
+        assert!(!wrap_styled_line(&cjk, 1, 0).is_empty());
+
+        // A space exactly at index width must not produce a width+1 row.
+        let line = Line::from(vec![Span::styled("aaaa bbbb cccc".to_string(), style)]);
+        let rows = wrap_styled_line(&line, 4, 0);
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, vec!["aaaa", "bbbb", "cccc"]);
+    }
+
+    #[test]
+    fn test_render_trace_entry_truncates_by_display_width() {
+        let entry = ProcessedTraceEntry {
+            line: parse_trace_line("tool: read (日本語日本語日本語日本語日本語)"),
+            raw_body: String::new(),
+            count: 1,
+        };
+        let line = render_trace_entry(&entry, 16);
+        let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+        assert!(w <= 16, "rendered width {w}");
+    }
+
+    #[test]
+    fn test_refresh_scheduler_coalesces_requests() {
+        let mut s = RefreshScheduler::default();
+        assert!(s.request());
+        assert_eq!(s.generation, 1);
+        // Many requests while in flight collapse into one pending follow-up.
+        assert!(!s.request());
+        assert!(!s.request());
+        assert!(!s.request());
+        assert_eq!(s.generation, 1);
+        let d = s.on_response(1);
+        assert_eq!(
+            d,
+            ResponseDecision {
+                apply: false,
+                start_next: true
+            }
+        );
+        assert_eq!(s.generation, 2);
+        assert!(s.in_flight);
+        assert!(!s.pending);
+        // The follow-up applies and nothing further is started.
+        let d = s.on_response(2);
+        assert_eq!(
+            d,
+            ResponseDecision {
+                apply: true,
+                start_next: false
+            }
+        );
+        assert!(!s.in_flight);
+        assert!(s.request());
+        assert_eq!(s.generation, 3);
+    }
+
+    #[test]
+    fn test_refresh_scheduler_drops_stale_generation() {
+        let mut s = RefreshScheduler::default();
+        assert!(s.request());
+        let d = s.on_response(99);
+        assert!(!d.apply && !d.start_next);
+    }
+
+    // ---- kill action -------------------------------------------------------
+
+    const KILL_WORKER_CMD: &str = "node /x/opencode-companion.mjs task-worker --job-id job-a";
+    /// A pid that cannot exist on a live system, so a real kill thread started
+    /// by a test finds nothing to signal.
+    const GHOST_PID: i64 = 2_147_000_000;
+
+    fn kill_job(id: &str, status: &str, pid: Option<i64>) -> JobItem {
+        JobItem {
+            id: id.to_string(),
+            status: status.to_string(),
+            status_category: StatusCategory::from_status(status),
+            pid,
+            pid_start_time: Some("111".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn kill_app(jobs: Vec<JobItem>, fake_pids: &[i64]) -> App {
+        let table = kill::testing::FakeTable::default();
+        for &pid in fake_pids {
+            table.add(pid as i32, 1, pid as i32, "111", KILL_WORKER_CMD, false);
+        }
+        let mut workspaces = HashMap::new();
+        for j in &jobs {
+            workspaces.insert(
+                j.id.clone(),
+                WorkspaceInfo {
+                    label: "ws".to_string(),
+                    path: Some("/home/me/ws".to_string()),
+                },
+            );
+        }
+        let mut app = App {
+            jobs,
+            all_workspaces: true,
+            job_workspaces: workspaces,
+            proc_table: Box::new(table),
+            own_identity: kill::SelfIdentity { pid: 500, pgid: 500 },
+            ..Default::default()
+        };
+        app.table_state.select(Some(0));
+        app
+    }
+
+    fn key(c: char) -> KeyEvent {
+        let mods = if c.is_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        KeyEvent::new(KeyCode::Char(c), mods)
+    }
+
+    #[test]
+    fn test_k_opens_confirm_kill_and_lowercase_k_still_moves_up() {
+        let mut app = kill_app(
+            vec![
+                kill_job("job-a", "running", Some(GHOST_PID)),
+                kill_job("job-b", "running", Some(GHOST_PID + 1)),
+            ],
+            &[GHOST_PID],
+        );
+        app.table_state.select(Some(1));
+        app.handle_key_event(key('k'));
+        assert_eq!(app.table_state.selected(), Some(0), "k is Up");
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        app.handle_key_event(key('K'));
+        match &app.input_mode {
+            InputMode::ConfirmKill { target } => {
+                assert_eq!(target.job_id, "job-a");
+                assert_eq!(target.pid, GHOST_PID as i32);
+                assert_eq!(target.pid_start_time, "111");
+                assert_eq!(target.workspace_path, "/home/me/ws");
+                assert_eq!(target.cmdline_snapshot, KILL_WORKER_CMD);
+            }
+            other => panic!("expected ConfirmKill, got {other:?}"),
+        }
+        assert_eq!(app.action_error_text(), None);
+    }
+
+    #[test]
+    fn test_kill_refusals_report_error_and_open_no_dialog() {
+        let cases: Vec<(JobItem, &str)> = vec![
+            (kill_job("job-a", "completed", Some(GHOST_PID)), "already completed"),
+            (kill_job("job-a", "failed", Some(GHOST_PID)), "already failed"),
+            (kill_job("job-a", "cancelled", Some(GHOST_PID)), "already cancelled"),
+            (kill_job("job-a", "running", None), "no pid"),
+            (kill_job("job-a", "running", Some(1)), "invalid pid"),
+            (kill_job("job-a", "running", Some(500)), "this TUI"),
+            (kill_job("job-a", "running", Some(GHOST_PID + 7)), "not running"),
+        ];
+        for (job, needle) in cases {
+            let mut app = kill_app(vec![job], &[GHOST_PID, 500, 1]);
+            app.handle_key_event(key('K'));
+            assert_eq!(app.input_mode, InputMode::Normal, "{needle}");
+            let err = app.action_error_text().unwrap_or_else(|| panic!("{needle}: no error"));
+            assert!(err.contains(needle), "{needle} not in {err}");
+        }
+    }
+
+    #[test]
+    fn test_kill_without_known_workspace_is_refused() {
+        let mut app = kill_app(vec![kill_job("job-a", "running", Some(GHOST_PID))], &[GHOST_PID]);
+        app.job_workspaces.clear();
+        app.handle_key_event(key('K'));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.action_error_text().unwrap().contains("no workspace"));
+    }
+
+    #[test]
+    fn test_kill_target_is_immutable_across_refresh_and_selection_change() {
+        let mut app = kill_app(
+            vec![
+                kill_job("job-a", "running", Some(GHOST_PID)),
+                kill_job("job-b", "running", Some(GHOST_PID + 1)),
+            ],
+            &[GHOST_PID, GHOST_PID + 1],
+        );
+        let (tx, rx) = mpsc::channel();
+        app.kill_tx = Some(tx);
+        app.handle_key_event(key('K'));
+        assert!(matches!(app.input_mode, InputMode::ConfirmKill { .. }));
+
+        // A background refresh swaps the whole list and the selection moves.
+        app.apply_refresh_outcome(Ok(RefreshPayload::AllWorkspaces {
+            jobs: vec![kill_job("job-z", "running", Some(GHOST_PID + 9))],
+            workspaces: HashMap::new(),
+        }));
+        app.table_state.select(Some(0));
+        match &app.input_mode {
+            InputMode::ConfirmKill { target } => assert_eq!(target.job_id, "job-a"),
+            other => panic!("dialog must survive a refresh: {other:?}"),
+        }
+
+        app.handle_key_event(key('y'));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.action_info_text().unwrap().contains("job-a"));
+        let outcome = rx.recv_timeout(Duration::from_secs(5)).expect("kill thread reports");
+        assert_eq!(outcome.job_id, "job-a", "acted on the captured target only");
+        // The ghost pid is not a live process, so identity verification refuses
+        // and nothing is signalled.
+        assert_eq!(outcome.severity, kill::Severity::Error);
+        assert!(outcome.message.contains("nothing was signalled"), "{}", outcome.message);
+        assert!(app.kill_in_flight.contains("job-a"));
+        app.apply_kill_outcome(outcome);
+        assert!(app.kill_in_flight.is_empty());
+    }
+
+    #[test]
+    fn test_kill_cancelled_with_n_or_esc_starts_nothing() {
+        for code in [KeyCode::Char('n'), KeyCode::Esc] {
+            let mut app = kill_app(vec![kill_job("job-a", "running", Some(GHOST_PID))], &[GHOST_PID]);
+            let (tx, rx) = mpsc::channel();
+            app.kill_tx = Some(tx);
+            app.handle_key_event(key('K'));
+            app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(app.input_mode, InputMode::Normal);
+            assert!(app.kill_in_flight.is_empty());
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        }
+    }
+
+    #[test]
+    fn test_kill_outcomes_land_in_action_error_and_survive_refresh() {
+        let mut app = App::default();
+        app.kill_in_flight.insert("job-a".to_string());
+        app.apply_kill_outcome(kill::KillOutcome {
+            job_id: "job-a".to_string(),
+            severity: kill::Severity::Error,
+            message: "kill refused for job job-a: boom".to_string(),
+        });
+        assert!(app.kill_in_flight.is_empty());
+        assert_eq!(app.action_error_text(), Some("kill refused for job job-a: boom"));
+        app.apply_refresh_outcome(refresh_ok_all());
+        app.apply_refresh_outcome(Err("companion down".to_string()));
+        assert_eq!(app.action_error_text(), Some("kill refused for job job-a: boom"));
+        assert_eq!(app.refresh_error.as_deref(), Some("companion down"));
+
+        app.apply_kill_outcome(kill::KillOutcome {
+            job_id: "job-a".to_string(),
+            severity: kill::Severity::Info,
+            message: "killed job job-a".to_string(),
+        });
+        app.apply_refresh_outcome(refresh_ok_all());
+        assert_eq!(app.action_info_text(), Some("killed job job-a"));
+    }
+
+    #[test]
+    fn test_render_confirm_kill_names_job_status_workspace_and_pid() {
+        use ratatui::backend::TestBackend;
+        let mut app = kill_app(vec![kill_job("job-a", "running", Some(GHOST_PID))], &[GHOST_PID]);
+        app.handle_key_event(key('K'));
+        for &(w, h) in &[(10, 3), (30, 8), (100, 12), (100, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| render_ui(f, &mut app)).unwrap();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render_ui(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in ["job-a", "running", "/home/me/ws", &GHOST_PID.to_string()] {
+            assert!(text.contains(needle), "dialog must show {needle}");
+        }
+    }
+
+    #[test]
+    fn test_job_item_carries_pid_and_start_time() {
+        let raw: RawJob = serde_json::from_str(
+            r#"{"id":"a","status":"running","pid":77,"pidStartTime":"12345"}"#,
+        )
+        .unwrap();
+        let item = JobItem::from_raw(raw);
+        assert_eq!(item.pid, Some(77));
+        assert_eq!(item.pid_start_time.as_deref(), Some("12345"));
+        let old: RawJob = serde_json::from_str(r#"{"id":"a","status":"running","pid":77}"#).unwrap();
+        assert_eq!(JobItem::from_raw(old).pid_start_time, None);
     }
 }

@@ -105,7 +105,12 @@ in
       # script, so the check phase needs node on PATH. The build sandbox has
       # no system PATH, so without this the four clear tests fail with
       # "failed to execute node" instead of the assertions they mean to test.
-      nativeCheckInputs = [ pkgs.nodejs ];
+      # The real-process kill tests in kill.rs fork a fake worker tree with a
+      # detached `setsid sleep` grandchild, so util-linux is needed too.
+      nativeCheckInputs = [
+        pkgs.nodejs
+        pkgs.util-linux
+      ];
     })
     markdownlint-cli2 # markdown linter surfaced via none-ls diagnostics
 
