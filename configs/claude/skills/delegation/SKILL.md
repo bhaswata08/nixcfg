@@ -44,6 +44,23 @@ to agy and codex dispatches.
 `task` accepts `--agent`, `--backend`, `--background`, `--fresh`, `--model`,
 `--resume-last`, `--review-rounds`, `--task-file`, `--wait`, and `--write`.
 
+## Job state location
+
+Every dispatch keeps its job state in `~/.local/share/opencode-companion`,
+which `modules/environment.nix` exports as `OPENCODE_COMPANION_DATA`. `oco` and
+`/opencode:status` read only that folder, so a job whose state is written
+anywhere else does not show up in them.
+
+- Do not set `OPENCODE_COMPANION_DATA` on a dispatch. In particular, never point
+  it at a worktree or repo path such as `<repo>/.superpowers/sdd/companion`.
+- If a shell has it unset, the companion falls back to a `/tmp` folder that can
+  change between calls. Set it to
+  `/home/bhaswata/.local/share/opencode-companion` explicitly. Use no other path.
+- If the sandbox cannot write that folder, say so and ask for it to be added to
+  the write allowlist. Do not move the state somewhere writable.
+- A plain `status` lists only the current Claude session's jobs. Add `--all`
+  to see jobs from other sessions.
+
 ## Quota
 
 agy and codex are already paid for, so no dispatch costs money per call. agy
