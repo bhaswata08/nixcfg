@@ -46,8 +46,8 @@
     # Model for an agy dispatch that names none (`--backend agy` on a seat
     # whose default is elsewhere). Without it agy falls back to the `model`
     # key in its settings.json, which still names the retired Gemini 3.8
-    # Flash. Hydrogen is the only Gemini 4 model the Jio plan includes.
-    AGY_MODEL = "gemini-4-hydrogen-high";
+    # Flash. Helium is the default Gemini model for agy dispatches.
+    AGY_MODEL = "gemini-helium-high";
   };
 
 }

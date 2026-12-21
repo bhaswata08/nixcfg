@@ -77,7 +77,7 @@ answering those makes the plan worse, not better.
 ## Fallbacks
 
 If codex cannot be reached or its Plus quota is spent, the plugin falls back to
-agy `gemini-4-hydrogen-xhigh` by itself. If that fails too, run the review on
+agy `gemini-helium-xhigh` by itself. If that fails too, run the review on
 Claude Sonnet. Do not fall back to muse spark: adversarial critique rewards a strong
 model, and a weak critic produces exactly the invented-objection noise this
 skill exists to avoid.

@@ -16,18 +16,18 @@ itself.
 
 | Seat | Default | Fallback |
 |---|---|---|
-| `coder` | agy `gemini-4-hydrogen-high` | codex `gpt-6.2-sol` high |
-| `reviewer` | codex `gpt-6.3-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
-| `adversary` | codex `gpt-6.3-astra` xhigh, read-only | agy `gemini-4-hydrogen-xhigh` |
+| `coder` | agy `gemini-helium-high` | codex `gpt-6.2-sol` high |
+| `reviewer` | codex `gpt-6.3-astra` xhigh, read-only | agy `gemini-helium-xhigh` |
+| `adversary` | codex `gpt-6.3-astra` xhigh, read-only | agy `gemini-helium-xhigh` |
 
 Astra is the strongest model on either plan (AA Intelligence 62, against
-Hydrogen xhigh's 54), but it spends Plus quota fastest, so it sits on the short
+Helium xhigh's 54), but it spends Plus quota fastest, so it sits on the short
 read-only seats and the long coder turns stay on agy. The Google plan covers
-only Gemini 4 Hydrogen; Neon, Carbon and the Claude models in the agy TUI need
+only Gemini Helium and Hydrogen; Neon, Carbon and the Claude models in the agy TUI need
 a paid Google AI Pro or Ultra plan.
 
 `--backend agy|codex` in the rescue prompt overrides a seat's default. With an
-explicit backend and no `--model`, agy runs `AGY_MODEL` (Hydrogen high) and
+explicit backend and no `--model`, agy runs `AGY_MODEL` (Helium high) and
 codex runs its own default (`gpt-6.2-sol`) at `CODEX_EFFORT`. The standalone
 `review` and `adversarial-review` commands take no `--backend`; they follow the
 `reviewer` and `adversary` seat defaults unless `OPENCODE_BACKEND` is set.
