@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<title>Read aloud</title>
+	<!-- ../v1 is the plugin SDK the desktop editor keeps beside user plugins in
+	     ~/.local/share/onlyoffice/desktopeditors/sdkjs-plugins/. -->
+	<script src="../v1/plugins.js"></script>
+	<script src="../v1/plugins-ui.js"></script>
+	<link rel="stylesheet" href="../v1/plugins.css">
+	<style>
+		body { margin: 0; padding: 12px; font: 12px/1.4 Arial, sans-serif; }
+		.row { display: flex; gap: 8px; margin-bottom: 12px; }
+		.row button { flex: 1; height: 28px; }
+		label { display: block; margin-bottom: 4px; }
+		input[type=range] { width: 100%; }
+		#status { margin: 12px 0 6px; opacity: 0.8; }
+		#now { white-space: pre-wrap; opacity: 0.9; max-height: 50vh; overflow: auto; }
+		.hint { margin-top: 16px; opacity: 0.6; }
+	</style>
+</head>
+<body>
+	<div class="row">
+		<button id="speak" class="btn-text-default">Read selection</button>
+		<button id="stop" class="btn-text-default" disabled>Stop</button>
+	</div>
+	<label for="speed">Speed <span id="speedval"></span></label>
+	<input id="speed" type="range" min="0.8" max="2.5" step="0.1">
+	<div id="status">Idle</div>
+	<div id="now"></div>
+	<div class="hint">Select text, then click Read selection, or right-click the
+		selection and pick Read aloud. Keep this panel open: the right-click item
+		only appears while it is running.</div>
+	<script src="scripts/read-aloud.js"></script>
+</body>
+</html>

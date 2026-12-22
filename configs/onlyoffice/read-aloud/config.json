@@ -1,0 +1,29 @@
+{
+	"name": "Read aloud",
+	"guid": "asc.{308C196E-8061-4E4D-914C-2F23BC8D7207}",
+	"version": "1.0.0",
+	"offered": "bhaswata",
+	"variations": [
+		{
+			"description": "Read the selected text aloud with the local Phonon TTS server on 127.0.0.1:8880.",
+			"url": "index.html",
+			"icons": [ "resources/img/icon.png", "resources/img/icon@2x.png" ],
+			"icons2": [
+				{
+					"100%": { "normal": "resources/img/icon.png" },
+					"200%": { "normal": "resources/img/icon@2x.png" }
+				}
+			],
+			"isViewer": true,
+			"EditorsSupport": [ "word", "cell", "slide", "pdf" ],
+			"isVisual": true,
+			"isModal": false,
+			"isInsideMode": true,
+			"initDataType": "text",
+			"initOnSelectionChanged": false,
+			"isUpdateOleOnResize": false,
+			"events": [ "onContextMenuShow", "onContextMenuClick" ],
+			"buttons": []
+		}
+	]
+}
