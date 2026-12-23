@@ -7,8 +7,26 @@ let
     model = ''"gpt-6.2-sol"'';
     model_reasoning_effort = ''"medium"'';
   };
+
+  # The deny floor from agent-deny.nix, as forbidden prefix rules. The opencode
+  # plugin lets the codex coder bypass its sandbox only when it finds forbidden
+  # rules under ~/.codex/rules, because workspace-write blocks git writes,
+  # network, nix and ~/.gradle. These also apply to interactive codex runs,
+  # where a forbidden command is refused without asking.
+  #
+  # Its own file: codex appends the approvals you grant to default.rules, so
+  # that one stays writable and this one can be a store symlink.
+  denyRules = lib.concatMapStrings (
+    c:
+    let
+      words = lib.filter (w: w != "") (lib.splitString " " c);
+    in
+    "prefix_rule(pattern=${builtins.toJSON words}, decision=\"forbidden\", justification=\"agent deny floor (nixcfg configs/agent-deny.nix)\")\n"
+  ) (import ./agent-deny.nix);
 in
 {
+  home.file.".codex/rules/deny.rules".text = denyRules;
+
   home.activation.codexConfigSeed = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     f="$HOME/.codex/config.toml"
     mkdir -p "$HOME/.codex"

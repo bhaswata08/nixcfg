@@ -97,61 +97,12 @@ let
     "read_file(/run/current-system)"
   ];
 
-  # Verified against agy 1.1.19 on 2026-09-07: a deny rule beats
-  # `--dangerously-skip-permissions`. Running `echo X` with that flag and
-  # `command(echo)` denied gives
-  #   "Permission denied for command(echo X). Matches user-configured deny rule."
-  # So this list is the one part of the permission config that holds no matter
-  # how the run is launched, which makes it the right place for the commands
-  # that must never happen by accident.
-  #
-  # It catches accidents, not intent: `command(node)` is allowed above, so
-  # anything here is still reachable through `node -e`. Only the terminal
-  # sandbox would close that. It starts here since the read_file mounts above
-  # (2026-12-10), but the runner does not pass `--sandbox` yet.
-  #
-  # Matching is by argument prefix, so `command(git push)` covers
-  # `git push --force origin main` but nothing rewrites the command first. A
-  # rule cannot match a flag that appears in an arbitrary position, which is
-  # why these name whole verbs rather than trying to catch `curl -d`.
-  deny = [
-    # privilege escalation
-    "command(sudo)"
-    "command(doas)"
-    "command(su)"
-
-    # publishing, and history rewrites that lose work
-    "command(git push)"
-    "command(git reset --hard)"
-    "command(git clean)"
-    "command(git rebase)"
-    "command(git filter-branch)"
-    "command(gh pr create)"
-    "command(gh pr merge)"
-    "command(gh release)"
-    "command(gh repo delete)"
-    "command(npm publish)"
-
-    # destructive filesystem operations
-    "command(rm -rf)"
-    "command(rm -r)"
-    "command(dd)"
-    "command(mkfs)"
-    "command(chown)"
-    "command(chmod -R)"
-
-    # the machine itself
-    "command(shutdown)"
-    "command(reboot)"
-    "command(systemctl)"
-    "command(nix-collect-garbage)"
-    "command(nixos-rebuild)"
-
-    # reaching other hosts
-    "command(ssh)"
-    "command(scp)"
-    "command(rsync)"
-  ];
+  # The deny list is the floor: it beats `--dangerously-skip-permissions`.
+  # It lives in agent-deny.nix, shared with codex, where the verification
+  # notes and matching caveats are. The terminal sandbox would be the real
+  # boundary; it starts since the read_file mounts above (2026-12-10), but the
+  # runner does not pass `--sandbox` yet.
+  deny = map (c: "command(${c})") (import ./agent-deny.nix);
 
   allowJson = builtins.toJSON allow;
   denyJson = builtins.toJSON deny;
