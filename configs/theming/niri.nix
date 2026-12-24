@@ -16,9 +16,6 @@
     prefer-no-csd
     input {
         keyboard {
-            xkb {
-                # options "caps:swapescape"
-            }
             numlock
         }
 
@@ -53,14 +50,14 @@
         mode "1920x1080@120.030"
         scale 1.5
         transform "normal"
-        position x=1280 y=0
+        position x=0 y=0
     }
     
     output "HDMI-A-1" {
         mode "1920x1080@60.000"
         scale 1
         transform "normal"
-        position x=0 y=0
+        position x=1280 y=0
     }
 
     // QT_QPA_PLATFORMTHEME, QT_STYLE_OVERRIDE, XCURSOR_THEME and XCURSOR_SIZE

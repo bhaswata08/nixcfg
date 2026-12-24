@@ -100,6 +100,10 @@ in
     known['tasict-opencode-plugin-cc'] = {
         'source': {'source': 'github', 'repo': 'tasict/opencode-plugin-cc'},
         'installLocation': os.path.expanduser('~/.claude/plugins/marketplaces/tasict-opencode-plugin-cc'),
+        # Home Manager owns this path as a store symlink. If Claude Code
+        # auto-updates the marketplace it replaces the symlink with a git
+        # clone, and the next activation fails on the collision.
+        'autoUpdate': False,
         'lastUpdated': now
     }
     with open(known_path, 'w') as f:

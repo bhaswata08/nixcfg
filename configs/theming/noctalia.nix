@@ -52,9 +52,22 @@
             });
       }).overrideAttrs
         (old: {
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.perl ];
           installPhase = old.installPhase + ''
             substituteInPlace $out/share/noctalia-shell/Modules/Panels/SessionMenu/SessionMenu.qml \
               --replace-fail 'return Color.mSurface;' 'return Qt.alpha(Color.mSurface, 0.45);'
+
+            # Qt 6.12 added a `Color` singleton to QtQuick, and it shadows
+            # noctalia's own `Commons/Color.qml` singleton in every file that
+            # imports both. `Color.mOnSurface` and friends come back undefined,
+            # so the bar draws its pills with black text and no icons. Renaming
+            # noctalia's singleton to `NColor` takes it out of the clash. Drop
+            # this once the noctalia input renames it upstream.
+            cd $out/share/noctalia-shell
+            mv Commons/Color.qml Commons/NColor.qml
+            find . \( -name '*.qml' -o -name '*.js' \) -print0 \
+              | xargs -0 perl -pi -e 's/(?<![\w.])Color(?=\.)/NColor/g; s/^(\s*target:\s*)Color\s*$/$1NColor\n/'
+            cd - >/dev/null
           '';
         });
   };

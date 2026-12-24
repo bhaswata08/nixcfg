@@ -21,7 +21,13 @@
       Type = "oneshot";
       RemainAfterExit = true;
     };
+    # `--if-not-exists` still downloads the .flatpakrepo before it checks, so
+    # a switch that restarts NetworkManager failed here even with flathub
+    # already configured. Check for the remote first and skip the network.
     script = ''
+      if flatpak remotes --system --columns=name | grep -qx flathub; then
+        exit 0
+      fi
       flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
     '';
   };
