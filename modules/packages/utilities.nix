@@ -30,7 +30,7 @@
     pciutils
     usbutils
     powertop
-    nvtopPackages.full
+    nvtop
     vulkan-tools
     steam-run
     flatpak
@@ -43,6 +43,7 @@
     ngrok
     file
     yazi
+    openfortivpn
   ];
 
   programs.appimage.enable = true;

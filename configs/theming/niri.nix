@@ -165,20 +165,17 @@
     // ~/.config/wallust/wezterm/colors-wezterm.toml, the hand-tuned file that
     // configs/wezterm.nix treats as the source of truth. Regenerate by hand
     // when you actually want new colors.
-    // noctalia-shell is spawned here (not as a user unit), so it only runs
-    // under niri and stays off in xfce, where it crashes with no wl_display.
-    // After a rebuild that moves the package, restart niri so the ipc
-    // keybinds point at the new instance.
-    spawn-at-startup "noctalia-shell"
+    // noctalia is spawned here (not as a user unit), so it only runs under
+    // niri and stays off in xfce. A rebuild does not restart it: relog to
+    // pick up a new version.
+    spawn-at-startup "noctalia"
     spawn-at-startup "xwayland-satellite"
     spawn-at-startup "systemctl" "--user" "start" "hyprpolkitagent"
     spawn-at-startup "nm-applet"
     spawn-at-startup "wl-paste" "--watch" "cliphist" "store"
     spawn-at-startup "blueman-applet"
     spawn-at-startup "sunsetr"
-    // Notifications are owned by noctalia-shell; swaync is not started.
-    // TODO: Change to quickshell
-    // spawn-at-startup "waybar"
+    // Notifications and bar are owned by noctalia; swaync/waybar are not started.
 
 
     // To run a shell command (with variables, pipes, etc.), use spawn-sh-at-startup:
@@ -289,8 +286,8 @@
         Super+B hotkey-overlay-title="Spawn Browser: zen" {spawn "zen"; }
         Super+E hotkey-overlay-title="Spawn Explorer: nautilus" {spawn "nautilus"; }
         Super+Space hotkey-overlay-title="Quick runner: rofi calc/emoji/web/run" { spawn-sh "rofi -show calc -theme ~/.config/rofi/runner.rasi"; }
-        Super+V { spawn-sh "noctalia-shell ipc call launcher clipboard"; }
-        Ctrl+Alt+Delete { spawn-sh "noctalia-shell ipc call sessionMenu toggle"; }
+        Super+V { spawn "noctalia" "msg" "panel-toggle" "clipboard"; }
+        Ctrl+Alt+Delete { spawn "noctalia" "msg" "panel-toggle" "session"; }
 
         XF86AudioRaiseVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.1+ -l 1.0"; }
         XF86AudioLowerVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.1-"; }

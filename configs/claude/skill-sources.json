@@ -1,0 +1,55 @@
+{
+  "version": 3,
+  "skills": {
+    "retro-marimo-pair": {
+      "source": "marimo-team/marimo-pair",
+      "sourceUrl": "https://github.com/marimo-team/marimo-pair.git",
+      "skillPath": "skills/retro-marimo-pair/SKILL.md"
+    },
+    "marimo-pair": {
+      "source": "marimo-team/marimo-pair",
+      "sourceUrl": "https://github.com/marimo-team/marimo-pair.git",
+      "skillPath": "skills/marimo-pair/SKILL.md"
+    },
+    "find-skills": {
+      "source": "vercel-labs/skills",
+      "sourceUrl": "https://github.com/vercel-labs/skills.git",
+      "skillPath": "skills/find-skills/SKILL.md"
+    },
+    "skill-creator": {
+      "source": "anthropics/skills",
+      "sourceUrl": "https://github.com/anthropics/skills.git",
+      "skillPath": "skills/skill-creator/SKILL.md"
+    },
+    "lavish": {
+      "source": "kunchenguid/lavish-axi",
+      "sourceUrl": "https://github.com/kunchenguid/lavish-axi.git",
+      "skillPath": "skills/lavish/SKILL.md"
+    },
+    "learn-profile": {
+      "source": "vasanthsreeram/Alvarmethod",
+      "sourceUrl": "https://github.com/vasanthsreeram/Alvarmethod.git",
+      "skillPath": "skills/learn-profile/SKILL.md"
+    },
+    "learn-verify": {
+      "source": "vasanthsreeram/Alvarmethod",
+      "sourceUrl": "https://github.com/vasanthsreeram/Alvarmethod.git",
+      "skillPath": "skills/learn-verify/SKILL.md"
+    },
+    "learn-visual": {
+      "source": "vasanthsreeram/Alvarmethod",
+      "sourceUrl": "https://github.com/vasanthsreeram/Alvarmethod.git",
+      "skillPath": "skills/learn-visual/SKILL.md"
+    },
+    "probe": {
+      "source": "vasanthsreeram/Alvarmethod",
+      "sourceUrl": "https://github.com/vasanthsreeram/Alvarmethod.git",
+      "skillPath": "skills/probe/SKILL.md"
+    },
+    "teach": {
+      "source": "vasanthsreeram/Alvarmethod",
+      "sourceUrl": "https://github.com/vasanthsreeram/Alvarmethod.git",
+      "skillPath": "skills/teach/SKILL.md"
+    }
+  }
+}

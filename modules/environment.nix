@@ -36,14 +36,18 @@
     # "state" to this path. Kept outside ~/.claude/plugins so a plugin version
     # bump, which changes the cache directory, does not orphan the history.
     OPENCODE_COMPANION_DATA = "/home/bhaswata/.local/share/opencode-companion";
-    # Absolute cap on one `agy --print` invocation. The agy runner has no idle
-    # watchdog, unlike the opencode transport, so its only timer is this one.
-    # Left at the shared 4h default, two jobs sat wedged for four hours each
-    # after their last tool call, and the failure they eventually reported was
-    # a stale stderr line from earlier in the run. Thirty minutes bounds what a
-    # wedged run costs without cutting off work that is still progressing: the
-    # longest job in a week of records ran 28 minutes of real activity.
-    AGY_PRINT_TIMEOUT_MS = "1800000";
+    # Absolute cap on one `agy --print` invocation. This is only a backstop.
+    # The runner's idle watchdog (AGY_IDLE_TIMEOUT_MS, default 10 minutes with
+    # no stream activity) is what catches a wedged run. At the shared 4h
+    # default, two wedged jobs once sat for four hours each. A 30-minute cap
+    # then killed a healthy job mid-pytest, so the cap stays well above real
+    # job lengths.
+    AGY_PRINT_TIMEOUT_MS = "7200000";
+    # Model for an agy dispatch that names none (`--backend agy` on a seat
+    # whose default is elsewhere). Without it agy falls back to the `model`
+    # key in its settings.json, which still names the retired Gemini 3.8
+    # Flash. Helium is the default Gemini model for agy dispatches.
+    AGY_MODEL = "gemini-helium-high";
   };
 
 }

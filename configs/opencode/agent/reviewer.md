@@ -1,7 +1,7 @@
 ---
 description: Read-only review agent. Reviews a diff for correctness bugs and reports findings without editing.
 mode: all
-model: synthetic/hf:zai-org/GLM-5.3-Flash
+model: openrouter/z-ai/glm-5.3-flash
 temperature: 0.1
 tools:
   write: false

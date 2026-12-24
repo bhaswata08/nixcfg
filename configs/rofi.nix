@@ -87,27 +87,28 @@ in
       pkgs.rofi-calc
       pkgs.rofi-emoji
     ];
-    terminal = "${pkgs.wezterm}/bin/wezterm";
-    modes = [
-      "drun"
-      "run"
-      "window"
-      "filebrowser"
-      "calc"
-      "emoji"
-      {
-        name = "websearch";
-        # By name, not by store path: runner.rasi has to name this mode too,
-        # and a static .rasi cannot hold a store path. Resolving through PATH
-        # lets both spell it the same way.
-        path = "rofi-websearch";
-      }
-      {
-        name = "glyph";
-        path = "rofi-glyph";
-      }
-    ];
-    extraConfig = {
+
+    # One flat attrset written straight into the rasi `configuration` block.
+    # home-manager folded the old terminal/modes/extraConfig options into this,
+    # and a script mode is now the native "name:path" string rather than a
+    # { name; path; } submodule.
+    settings = {
+      terminal = "${pkgs.wezterm}/bin/wezterm";
+
+      # Script modes are named, not given a store path: runner.rasi has to name
+      # them too, and a static .rasi cannot hold a store path. Resolving through
+      # PATH lets both spell it the same way.
+      modes = [
+        "drun"
+        "run"
+        "window"
+        "filebrowser"
+        "calc"
+        "emoji"
+        "websearch:rofi-websearch"
+        "glyph:rofi-glyph"
+      ];
+
       # Themes come from -theme on the command line (see configs/theming/
       # niri.nix), because the launcher and the runner use different ones.
       show-icons = true;
@@ -134,15 +135,11 @@ in
     "rofi/runner.rasi".source = ./rofi/runner.rasi;
   };
 
-  # noctalia's answer to HyDE's wallbash: its template processor renders this
-  # on every wallpaper and colour-scheme change, so rofi tracks the shell
-  # instead of holding a palette of its own. colorSchemes.useWallpaperColors
-  # and templates.enableUserTheming are both on in
-  # configs/theming/noctalia-config.json.
-  programs.noctalia-shell.user-templates.templates.rofi = {
-    input_path = "${./rofi/colors-template.rasi}";
-    output_path = "${config.xdg.configHome}/rofi/colors.rasi";
-  };
+  # noctalia's answer to HyDE's wallbash: its template processor renders
+  # ~/.config/rofi/colors.rasi from ./rofi/colors-template.rasi on every
+  # wallpaper and colour-scheme change, or via `noctalia msg templates-apply`.
+  # The user template is declared under `[theme.templates.user.rofi]` in
+  # configs/theming/noctalia.toml.
 
   # ~/.config/rofi/colors.rasi has to be a plain writable file, since noctalia
   # rewrites it; home-manager cannot own it. But rofi treats a missing @import
