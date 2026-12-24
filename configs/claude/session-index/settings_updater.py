@@ -177,6 +177,21 @@ def update_plugin(plugin_name: str) -> None:
     atomic_modify_settings(modifier)
 
 
+def update_marketplace(name: str, path: str) -> None:
+    """Declare a local directory marketplace in extraKnownMarketplaces.
+
+    Replaces the whole entry, so no key of an earlier source type survives.
+    """
+    def modifier(settings: dict) -> None:
+        if not isinstance(settings.get("extraKnownMarketplaces"), dict):
+            settings["extraKnownMarketplaces"] = {}
+        settings["extraKnownMarketplaces"][name] = {
+            "source": {"source": "directory", "path": path}
+        }
+
+    atomic_modify_settings(modifier)
+
+
 def update_defaults(defaults_json: str) -> None:
     """Apply enforce, union and seed policies from a JSON document.
 
@@ -262,7 +277,7 @@ def update_defaults(defaults_json: str) -> None:
 
 def main() -> None:
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: settings_updater.py <hook|enable-plugin|defaults> [args...]\n")
+        sys.stderr.write("Usage: settings_updater.py <hook|enable-plugin|set-marketplace|defaults> [args...]\n")
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -276,6 +291,11 @@ def main() -> None:
             sys.stderr.write("Usage: settings_updater.py enable-plugin <plugin_name>\n")
             sys.exit(1)
         update_plugin(sys.argv[2])
+    elif cmd == "set-marketplace":
+        if len(sys.argv) < 4:
+            sys.stderr.write("Usage: settings_updater.py set-marketplace <name> <path>\n")
+            sys.exit(1)
+        update_marketplace(sys.argv[2], sys.argv[3])
     elif cmd == "defaults":
         if len(sys.argv) < 3:
             sys.stderr.write("Usage: settings_updater.py defaults <json>\n")

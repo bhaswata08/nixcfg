@@ -12,6 +12,9 @@ let
     builtins.readFile "${opencodePluginSrc}/plugins/opencode/.claude-plugin/plugin.json"
   );
   pluginVersion = pluginJson.version;
+  # Relative to $HOME, and outside ~/.claude/plugins/marketplaces on purpose:
+  # see the OpenCode plugin entries below.
+  opencodeMarketplace = ".local/share/claude-marketplaces/tasict-opencode-plugin-cc";
 
   claudeSessionIndexPkg =
     pkgs.runCommand "claude-session-index"
@@ -234,7 +237,12 @@ in
   # versioned path orphans running sessions whenever the plugin version bumps.
   # The 'current' symlink provides a stable path across generations while
   # keeping the versioned directory available for tools that reference it.
-  home.file.".claude/plugins/marketplaces/tasict-opencode-plugin-cc".source = opencodePluginSrc;
+  #
+  # The marketplace is registered as a local directory, so Claude Code reads it
+  # in place and never clones it. It owns ~/.claude/plugins/marketplaces: when
+  # this was a github source linked in there, Claude Code swapped the link for a
+  # git clone and the next activation failed on the collision.
+  home.file.${opencodeMarketplace}.source = opencodePluginSrc;
   home.file.".claude/plugins/cache/tasict-opencode-plugin-cc/opencode/${pluginVersion}".source =
     "${opencodePluginSrc}/plugins/opencode";
   home.file.".claude/plugins/cache/tasict-opencode-plugin-cc/opencode/current".source =
@@ -266,12 +274,8 @@ in
             known = {}
 
     known['tasict-opencode-plugin-cc'] = {
-        'source': {'source': 'github', 'repo': 'tasict/opencode-plugin-cc'},
-        'installLocation': os.path.expanduser('~/.claude/plugins/marketplaces/tasict-opencode-plugin-cc'),
-        # Home Manager owns this path as a store symlink. If Claude Code
-        # auto-updates the marketplace it replaces the symlink with a git
-        # clone, and the next activation fails on the collision.
-        'autoUpdate': False,
+        'source': {'source': 'directory', 'path': os.path.expanduser('~/${opencodeMarketplace}')},
+        'installLocation': os.path.expanduser('~/${opencodeMarketplace}'),
         'lastUpdated': now
     }
     with open(known_path, 'w') as f:
@@ -304,7 +308,11 @@ in
 
     "
 
-    # 3. Ensure enabled in settings.json safely via settings_updater.py
+    # 3. Declare the same source in settings.json. Claude Code re-registers the
+    # marketplace from there when the two files disagree.
+    ${pkgs.python3}/bin/python3 ${./claude/session-index/settings_updater.py} set-marketplace tasict-opencode-plugin-cc "$HOME/${opencodeMarketplace}"
+
+    # 4. Ensure enabled in settings.json safely via settings_updater.py
     ${pkgs.python3}/bin/python3 ${./claude/session-index/settings_updater.py} enable-plugin "opencode@tasict-opencode-plugin-cc"
   '';
 
