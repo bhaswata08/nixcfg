@@ -1,0 +1,348 @@
+diff --git a/src/app/engine.rs b/src/app/engine.rs
+index 11bd9db..c6e881c 100644
+--- a/src/app/engine.rs
++++ b/src/app/engine.rs
+@@ -91,8 +91,12 @@ impl App {
+                 self.fail_streak = 0;
+                 self.track_ended = false;
+                 self.start_ramp();
+-                self.record_play();
+-                self.fire_hook(Event::SongStart);
++                /* a retried song that already started is still the same play */
++                if !self.loaded {
++                    self.loaded = true;
++                    self.record_play();
++                    self.fire_hook(Event::SongStart);
++                }
+                 self.prefetch_next();
+                 self.queue_next();
+                 if let Some((id, pos)) = self.resume.take() {
+@@ -118,17 +122,8 @@ impl App {
+                 }
+             }
+             PlayerEvent::LoadError(msg) => {
+-                self.finish_fade();
+-                let name = self.now_track().map(Track::label).unwrap_or_default();
+-                self.fail_streak = self.fail_streak.saturating_add(1);
+-                if self.fail_streak >= 3 {
+-                    self.stop_playback();
+-                    self.error(format!("Playback failed 3 times in a row: {msg}"));
+-                } else {
+-                    self.error(format!(
+-                        "Can't play \u{201c}{name}\u{201d} ({msg}) — skipping"
+-                    ));
+-                    self.advance(true);
++                if !self.retry_stream() {
++                    self.fail_track(msg);
+                 }
+             }
+             PlayerEvent::Died => {
+@@ -144,6 +139,43 @@ impl App {
+         }
+     }
+ 
++    /// YouTube sometimes hands out a stream URL that answers 403. Drops the one
++    /// that just failed and loads the song again with a fresh one, once per play.
++    fn retry_stream(&mut self) -> bool {
++        let Some(track) = self.now_track().cloned() else {
++            return false;
++        };
++        if !ytdlp::forget_stream(&track.id) || self.retried {
++            return false;
++        }
++        self.retried = true;
++        self.finish_fade();
++        self.fade_plan = None;
++        if self.loaded && self.position > 1.0 {
++            self.resume = Some((track.id.clone(), self.position));
++        }
++        self.play_state = PlayState::Loading;
++        self.info(format!("Retrying \u{201c}{}\u{201d}", track.label()));
++        self.load_track(&track.id, track.duration);
++        true
++    }
++
++    /// Skips the current song, or stops after three failures in a row.
++    fn fail_track(&mut self, msg: String) {
++        self.finish_fade();
++        let name = self.now_track().map(Track::label).unwrap_or_default();
++        self.fail_streak = self.fail_streak.saturating_add(1);
++        if self.fail_streak >= 3 {
++            self.stop_playback();
++            self.error(format!("Playback failed 3 times in a row: {msg}"));
++        } else {
++            self.error(format!(
++                "Can't play \u{201c}{name}\u{201d} ({msg}) — skipping"
++            ));
++            self.advance(true);
++        }
++    }
++
+     pub(super) fn record_play(&mut self) {
+         let Some(track) = self.now_track().cloned() else {
+             return;
+@@ -232,7 +264,7 @@ impl App {
+                     self.error(format!("Playback failed: {e:#}"));
+                 }
+             }
+-            Err(msg) => self.on_player(PlayerEvent::LoadError(msg)),
++            Err(msg) => self.fail_track(msg),
+         }
+     }
+ 
+@@ -259,7 +291,7 @@ impl App {
+                     self.error(format!("Playback failed: {e:#}"));
+                 }
+             }
+-            Err(msg) => self.on_player(PlayerEvent::LoadError(msg)),
++            Err(msg) => self.fail_track(msg),
+         }
+     }
+ 
+@@ -330,6 +362,8 @@ impl App {
+             return false;
+         };
+         self.resume = None;
++        self.retried = false;
++        self.loaded = false;
+         self.current = Some(idx);
+         self.played.insert(idx);
+         self.position = 0.0;
+diff --git a/src/app/mod.rs b/src/app/mod.rs
+index cef1ef9..6414b8a 100644
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -147,6 +147,10 @@ pub struct App {
+     radio_played: HashSet<usize>,
+     resume_radio: bool,
+     fail_streak: u8,
++    /// Whether the current play already used its one retry with a fresh stream URL.
++    retried: bool,
++    /// Whether mpv has opened the current song since it was started.
++    loaded: bool,
+     want: Option<String>,
+     gapless_want: Option<String>,
+     queued: Option<(usize, String)>,
+@@ -314,6 +318,8 @@ impl App {
+             radio_played: HashSet::new(),
+             resume_radio: false,
+             fail_streak: 0,
++            retried: false,
++            loaded: false,
+             want: None,
+             gapless_want: None,
+             queued: None,
+diff --git a/src/app/playback.rs b/src/app/playback.rs
+index 4e09570..5a1dafc 100644
+--- a/src/app/playback.rs
++++ b/src/app/playback.rs
+@@ -18,6 +18,8 @@ impl App {
+         self.on_radio = false;
+         self.current = Some(i);
+         self.played.insert(i);
++        self.retried = false;
++        self.loaded = false;
+         self.play_state = PlayState::Loading;
+         self.position = match &self.resume {
+             Some((id, pos)) if *id == track.id => *pos,
+@@ -134,6 +136,8 @@ impl App {
+         self.result_cursor = Some(i);
+         self.radio_played.insert(i);
+         self.resume = None;
++        self.retried = false;
++        self.loaded = false;
+         self.play_state = PlayState::Loading;
+         self.position = 0.0;
+         self.duration = track.duration.map_or(0.0, f64::from);
+@@ -176,6 +180,8 @@ impl App {
+         self.resume = None;
+         self.sleep = None;
+         self.fail_streak = 0;
++        self.retried = false;
++        self.loaded = false;
+         self.fade_plan = None;
+         self.finish_fade();
+         if let Some(p) = self.player.as_mut() {
+diff --git a/src/app/tests/mod.rs b/src/app/tests/mod.rs
+index 67d56fd..509d661 100644
+--- a/src/app/tests/mod.rs
++++ b/src/app/tests/mod.rs
+@@ -256,6 +256,8 @@ fn playlist_drill_in() {
+     check_fail_streak_reset(&mut app);
+ 
+     check_volume_nan(&mut app);
+-    
++
++    check_stream_retry(&mut app);
++
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+diff --git a/src/app/tests/playback.rs b/src/app/tests/playback.rs
+index 441794c..efddb24 100644
+--- a/src/app/tests/playback.rs
++++ b/src/app/tests/playback.rs
+@@ -130,3 +130,112 @@ pub(super) fn check_volume_nan(app: &mut App) {
+         .as_ref()
+         .is_some_and(|status| status.level == Level::Error));
+ }
++
++pub(super) fn check_stream_retry(app: &mut App) {
++    use crate::config::{Crossfade, Local};
++    use crate::media::ytdlp::{cache_stream, forget_stream};
++
++    const IDS: [&str; 3] = ["retry_a1111", "retry_b1111", "retry_c1111"];
++    /* Cached URLs and a resolve that is already pending keep yt-dlp out of this. */
++    fn play(app: &mut App, i: usize) {
++        IDS.iter().for_each(|id| cache_stream(id, "http://dead"));
++        app.resolving = Some(IDS[i].into());
++        app.play_index(i);
++        app.want = None;
++    }
++    fn fail(app: &mut App, resolving: usize) {
++        app.resolving = Some(IDS[resolving].into());
++        app.on_player(PlayerEvent::LoadError("HTTP 403".into()));
++    }
++    /* The state after the fresh URL has been handed to mpv. */
++    fn reload(app: &mut App, i: usize) {
++        cache_stream(IDS[i], "http://fresh");
++        app.want = None;
++    }
++
++    app.audio = Audio::default();
++    app.local = Local::default();
++    app.crossfade = Crossfade::default();
++    app.shuffle = false;
++    app.repeat = RepeatMode::Off;
++    app.sleep = None;
++    app.fail_streak = 0;
++    app.queue = IDS.iter().map(|id| track(id, id)).collect();
++
++    // The first failure drops the URL and loads the same song again.
++    play(app, 0);
++    app.on_player(PlayerEvent::Position(Some(88.0)));
++    fail(app, 0);
++    assert_eq!((app.current, app.fail_streak), (Some(0), 0));
++    assert!(app.play_state == PlayState::Loading);
++    assert_eq!(app.want.as_deref(), Some(IDS[0]));
++    assert!(!forget_stream(IDS[0]));
++    // That position came from the previous song, as this one never loaded.
++    assert!(app.resume.is_none());
++
++    // Late events of the failed load are ignored.
++    app.on_player(PlayerEvent::EndOfFile);
++    app.on_player(PlayerEvent::LoadError("stale".into()));
++    assert_eq!((app.current, app.fail_streak), (Some(0), 0));
++
++    // A second failure skips, even when the song loaded in between.
++    reload(app, 0);
++    app.on_player(PlayerEvent::FileLoaded);
++    fail(app, 1);
++    assert_eq!((app.current, app.fail_streak), (Some(1), 1));
++    assert!(!forget_stream(IDS[0]));
++    assert!(!app.retried);
++
++    // yt-dlp failures are not retried, even with a URL left in the cache.
++    for audio in [false, true] {
++        play(app, 1);
++        app.want = Some(IDS[1].into());
++        app.fail_streak = 2;
++        if audio {
++            app.on_audio(IDS[1].into(), Err("download failed".into()));
++        } else {
++            app.on_stream(IDS[1].into(), Err("resolve failed".into()));
++        }
++        assert!(app.play_state == PlayState::Stopped);
++        assert!(forget_stream(IDS[1]));
++    }
++
++    // An error in the middle resumes there, and still counts as one play.
++    play(app, 2);
++    app.on_player(PlayerEvent::FileLoaded);
++    let plays = |app: &App| app.history_data.entries[IDS[2]].play_count;
++    let before = plays(app);
++    app.resume = Some((IDS[0].into(), 7.0));
++    app.on_player(PlayerEvent::Position(Some(42.5)));
++    fail(app, 2);
++    assert_eq!(app.resume, Some((IDS[2].into(), 42.5)));
++    reload(app, 2);
++    app.on_player(PlayerEvent::FileLoaded);
++    assert!(app.resume.is_none());
++    assert_eq!(plays(app), before);
++
++    // A saved position survives when the song fails before it loads.
++    app.resume = Some((IDS[2].into(), 75.0));
++    cache_stream(IDS[2], "http://dead");
++    app.resolving = Some(IDS[2].into());
++    app.start_track(2, true);
++    app.want = None;
++    fail(app, 2);
++    assert_eq!(app.resume, Some((IDS[2].into(), 75.0)));
++
++    // Moving on without a gap gives the next song its own retry.
++    play(app, 0);
++    app.on_player(PlayerEvent::FileLoaded);
++    app.retried = true;
++    app.queued = Some((1, IDS[1].into()));
++    app.on_player(PlayerEvent::EndOfFile);
++    assert_eq!(app.current, Some(1));
++    fail(app, 1);
++    assert_eq!((app.current, app.fail_streak), (Some(1), 0));
++    assert!(app.retried);
++
++    app.stop_playback();
++    IDS.iter().for_each(|id| {
++        forget_stream(id);
++    });
++}
+diff --git a/src/media/ytdlp.rs b/src/media/ytdlp.rs
+index 892b31d..9595ee5 100644
+--- a/src/media/ytdlp.rs
++++ b/src/media/ytdlp.rs
+@@ -241,6 +241,26 @@ fn cache_put(id: &str, stream: Stream, ttl: Duration) {
+     }
+ }
+ 
++/// Remove a cached stream URL for `id`, returning whether one was present.
++pub fn forget_stream(id: &str) -> bool {
++    url_cache()
++        .lock()
++        .ok()
++        .is_some_and(|mut cache| cache.remove(id).is_some())
++}
++
++#[cfg(test)]
++pub(crate) fn cache_stream(id: &str, url: &str) {
++    cache_put(
++        id,
++        Stream {
++            url: url.into(),
++            user_agent: None,
++        },
++        URL_TTL,
++    );
++}
++
+ fn inflight() -> &'static Mutex<HashSet<String>> {
+     static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+     SET.get_or_init(|| Mutex::new(HashSet::new()))
+@@ -556,6 +576,20 @@ mod tests {
+         assert_eq!(cache_get("cache-test-missing"), None);
+     }
+ 
++    #[test]
++    fn forget_stream_removes_cached_entry() {
++        let stream = Stream {
++            url: "http://forget-test".into(),
++            user_agent: None,
++        };
++        assert!(!forget_stream("forget-test-missing"));
++        cache_put("forget-test-hit", stream.clone(), Duration::from_secs(60));
++        assert_eq!(cache_get("forget-test-hit"), Some(stream));
++        assert!(forget_stream("forget-test-hit"));
++        assert_eq!(cache_get("forget-test-hit"), None);
++        assert!(!forget_stream("forget-test-hit"));
++    }
++
+     #[test]
+     fn inflight_claim_is_exclusive() {
+         let first = Inflight::begin("inflight-test").expect("first claim");

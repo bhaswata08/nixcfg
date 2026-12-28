@@ -35,6 +35,9 @@ let
   drift = inputs.drift.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.pkg-config ];
     buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.aws-lc ];
+    # YouTube sometimes hands out a stream URL that answers 403, and drift kept
+    # reusing it for four hours. Fetch a fresh one and retry once before skipping.
+    patches = (old.patches or [ ]) ++ [ ./drift-retry-stream.patch ];
   });
 in
 {
