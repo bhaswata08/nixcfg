@@ -28,6 +28,14 @@ let
   # (configs/no-mistakes.nix) can build the same derivation for its activation
   # script, which re-installs the daemon unit on switch. See that file for why.
   no-mistakes = pkgs.callPackage ./no-mistakes.nix { };
+
+  # nixpkgs' cargo-setup-hook exports AWS_LC_SYS_USE_SYSTEM=1, so aws-lc-sys
+  # (pulled in through ureq) wants a system AWS-LC. Drift's flake does not supply
+  # one. Drop this once upstream adds it to its own buildInputs.
+  drift = inputs.drift.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.pkg-config ];
+    buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.aws-lc ];
+  });
 in
 {
   environment.systemPackages = [
@@ -38,6 +46,7 @@ in
     # on the user profile via Home Manager (inputs.noctalia.homeModules.default);
     # an extra copy in systemPackages is unnecessary.
     inputs.herdr.packages.${pkgs.stdenv.hostPlatform.system}.default
+    drift
     herdr-navigator
     no-mistakes
   ];

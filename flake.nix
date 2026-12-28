@@ -51,6 +51,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    # YouTube Music terminal client.
+    drift = {
+      url = "github:drift-hq/drift";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     # opencode held at 1.19.0, the last release on the v1 HTTP API. 2.x moved
     # the API under /api behind auth and answers the old routes with its web
     # UI, so the companion's health check and every /session call get HTML

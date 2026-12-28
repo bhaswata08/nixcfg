@@ -20,6 +20,26 @@
         "type": "github"
       }
     },
+    "drift": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798318400,
+        "narHash": "sha256-jgYs7l2TiXh2lOZ6NQRIZgMZkkQrWKM0m1A5Ibpztdc=",
+        "owner": "drift-hq",
+        "repo": "drift",
+        "rev": "cb202b542824944ae98b86b3c21bc14e9e3f13ee",
+        "type": "github"
+      },
+      "original": {
+        "owner": "drift-hq",
+        "repo": "drift",
+        "type": "github"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": "nixpkgs-lib"
@@ -176,11 +196,11 @@
     "opencode-plugin-cc": {
       "flake": false,
       "locked": {
-        "lastModified": 1798014365,
-        "narHash": "sha256-ArmvXjiiWDye1eJYupli9kfy2XqgpOUDQwGKV0pkBeg=",
+        "lastModified": 1798026277,
+        "narHash": "sha256-5P09nfz3pGKHuPiy+T9rWfirkHj0hyGt3LsLcxOgVaI=",
         "owner": "bhaswata08",
         "repo": "opencode-plugin-cc",
-        "rev": "664f8136638a76d02eafc40d032b0e805ca288be",
+        "rev": "90a2fab0ef15f63ba098938ec2985069ab5ae39f",
         "type": "github"
       },
       "original": {
@@ -258,6 +278,7 @@
     "root": {
       "inputs": {
         "catppuccin": "catppuccin",
+        "drift": "drift",
         "herdr": "herdr",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs",
