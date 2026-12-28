@@ -196,11 +196,11 @@
     "opencode-plugin-cc": {
       "flake": false,
       "locked": {
-        "lastModified": 1798026277,
-        "narHash": "sha256-5P09nfz3pGKHuPiy+T9rWfirkHj0hyGt3LsLcxOgVaI=",
+        "lastModified": 1798438676,
+        "narHash": "sha256-dtAVfcOtfuIOKQMKc8xn1V9x6BNg5pFKgsAyDv67T/g=",
         "owner": "bhaswata08",
         "repo": "opencode-plugin-cc",
-        "rev": "90a2fab0ef15f63ba098938ec2985069ab5ae39f",
+        "rev": "c2be8b529aeb308284ed8708f7b2272711b5671a",
         "type": "github"
       },
       "original": {
