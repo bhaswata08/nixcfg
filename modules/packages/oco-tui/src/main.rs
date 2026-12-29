@@ -188,6 +188,10 @@ pub struct RawJob {
     pub status: Option<String>,
     #[serde(default)]
     pub backend: Option<String>,
+    /// What the running attempt uses. Absent on records from before the
+    /// companion wrote it, null when the backend picks its own model.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -369,11 +373,9 @@ impl JobItem {
         let log = log_path
             .and_then(|path| std::fs::read(path).ok())
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-        let model = resolve_model(
-            raw.request.as_ref(),
-            raw.backend.as_deref(),
-            log.as_deref(),
-        );
+        let model = raw.model.filter(|m| !m.is_empty()).unwrap_or_else(|| {
+            resolve_model(raw.request.as_ref(), raw.backend.as_deref(), log.as_deref())
+        });
         let tools = match log.as_deref().map(count_tools) {
             Some((calls, 0)) => calls.to_string(),
             Some((calls, failures)) => format!("{calls}/{failures}"),
@@ -449,7 +451,7 @@ impl JobItem {
     }
 }
 
-/// The model a job is running on.
+/// The model a job ran on, for records without a top-level `model`.
 ///
 /// The companion records the dispatched model in `request.model` and never
 /// rewrites it. When a job falls back it only updates the top-level `backend`,
@@ -3521,6 +3523,7 @@ mod tests {
             job_type: Some("task".to_string()),
             status: Some("running".to_string()),
             backend: Some("agy".to_string()),
+            model: None,
             agent: Some("coder".to_string()),
             created_at: Some("2026-09-07T10:00:00Z".to_string()),
             updated_at: Some("2026-09-07T10:05:00Z".to_string()),
@@ -3892,6 +3895,13 @@ mod tests {
         }));
         assert_eq!(job.model, "gemini-helium-high");
         assert!(matches_filter(&job, "HELIUM"));
+
+        // The companion's own record of the attempt wins over the request.
+        let job = job_from_json(serde_json::json!({
+            "id": "d", "backend": "codex", "model": "gpt-6.2-sol",
+            "request": {"model": "gemini-helium-high", "backend": "agy"}
+        }));
+        assert_eq!(job.model, "gpt-6.2-sol");
 
         // Explicit --backend dispatches record no model.
         let job = job_from_json(serde_json::json!({
@@ -5007,6 +5017,7 @@ console.log(JSON.stringify({ cleared: [] }));
             job_type: Some("task".to_string()),
             status: Some("completed".to_string()),
             backend: Some("agy".to_string()),
+            model: None,
             agent: Some("coder".to_string()),
             created_at: Some("2026-09-10T11:35:56.157Z".to_string()),
             updated_at: Some("2026-09-10T11:45:40.721Z".to_string()),
