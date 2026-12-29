@@ -592,6 +592,12 @@ fn local_time(ms: u64) -> Option<libc::tm> {
     }
 }
 
+/// `HH:MM:SS` in the system timezone for one of the companion's UTC timestamps.
+fn local_clock(ts: &str) -> Option<String> {
+    let tm = local_time(parse_rfc3339_ms(ts)?)?;
+    Some(format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec))
+}
+
 /// Clock time for a job started today, the date for anything older.
 fn started_label(started: &libc::tm, now: &libc::tm) -> String {
     const MONTHS: [&str; 12] = [
@@ -981,6 +987,8 @@ impl TraceLine {
     }
 }
 
+/// Splits a log line into its local clock time and body. A timestamp that is
+/// not the companion's UTC form keeps the clock time as written.
 pub fn extract_timestamp(line: &str) -> (Option<String>, &str) {
     let trimmed = line.trim();
     if trimmed.starts_with('[') {
@@ -999,9 +1007,10 @@ pub fn extract_timestamp(line: &str) -> (Option<String>, &str) {
                         && b[6].is_ascii_digit()
                         && b[7].is_ascii_digit()
                     {
-                        let hh_mm_ss = &time_part[..8];
+                        let clock =
+                            local_clock(inside).unwrap_or_else(|| time_part[..8].to_string());
                         let rest = trimmed[close_bracket + 1..].trim_start();
-                        return (Some(hh_mm_ss.to_string()), rest);
+                        return (Some(clock), rest);
                     }
                 }
             }
@@ -3606,13 +3615,36 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_timestamp_uses_system_timezone() {
+        let ts = "2026-12-29T11:47:45.914Z";
+        let tm = local_time(parse_rfc3339_ms(ts).unwrap()).unwrap();
+        let expected = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        assert_eq!(
+            extract_timestamp(&format!("[{ts}] [starting] go")),
+            (Some(expected), "[starting] go")
+        );
+        // The suite runs under whatever zone the host has, so pin the shift
+        // for the zones whose offset is known.
+        match tm.tm_gmtoff {
+            0 => assert_eq!(local_clock(ts).as_deref(), Some("11:47:45")),
+            19_800 => assert_eq!(local_clock(ts).as_deref(), Some("17:17:45")),
+            _ => {}
+        }
+        // Not a UTC timestamp: shown as written.
+        assert_eq!(
+            extract_timestamp("[2026-12-29T11:47:45+02:00] go"),
+            (Some("11:47:45".to_string()), "go")
+        );
+    }
+
+    #[test]
     fn test_parse_five_trace_line_shapes() {
         // 1. tool: NAME (ARGS) with timestamp
         let l1 = "[2026-09-08T04:12:14.893Z] tool: run_command (gh issue view 11)";
         assert_eq!(
             parse_trace_line(l1),
             TraceLine::ToolCall {
-                timestamp: Some("04:12:14".to_string()),
+                timestamp: local_clock("2026-09-08T04:12:14Z"),
                 name: "run_command".to_string(),
                 args: "gh issue view 11".to_string(),
             }
@@ -3634,7 +3666,7 @@ mod tests {
         assert_eq!(
             parse_trace_line(l2),
             TraceLine::ToolDone {
-                timestamp: Some("04:12:16".to_string()),
+                timestamp: local_clock("2026-09-08T04:12:16Z"),
                 name: "run_command".to_string(),
                 duration: Some("1.66s".to_string()),
             }
@@ -3656,7 +3688,7 @@ mod tests {
         assert_eq!(
             parse_trace_line(l3),
             TraceLine::Thinking {
-                timestamp: Some("04:12:14".to_string()),
+                timestamp: local_clock("2026-09-08T04:12:14Z"),
                 duration: Some("6.16s".to_string()),
             }
         );
@@ -3676,7 +3708,7 @@ mod tests {
         assert_eq!(
             parse_trace_line(l4),
             TraceLine::Phase {
-                timestamp: Some("04:11:37".to_string()),
+                timestamp: local_clock("2026-09-08T04:11:37Z"),
                 phase: "investigating".to_string(),
                 message: "Running task...".to_string(),
             }
@@ -3699,7 +3731,7 @@ mod tests {
         assert_eq!(
             parse_trace_line(l5),
             TraceLine::Other {
-                timestamp: Some("04:12:04".to_string()),
+                timestamp: local_clock("2026-09-08T04:12:04Z"),
                 text: "session started (33102552-f3a4-4dbf-bdfd-d82a91758b82)".to_string(),
             }
         );
