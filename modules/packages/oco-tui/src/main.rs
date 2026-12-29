@@ -38,10 +38,11 @@ const ROW_SEL_BG: Color = Color::Rgb(47, 53, 73); // #2f3549
 pub const MAX_STATE_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
 pub const ACTION_ERROR_TTL: Duration = Duration::from_secs(8);
 
-/// Width of the DIRECTORY column. Wide enough for the common
-/// `~/<area>/<group>/<repo>` shape; anything longer is truncated from the left
-/// so the repository name stays visible.
-pub const DIRECTORY_COL_WIDTH: usize = 34;
+/// Width of the DIRECTORY column, enough for `~/…/<repo>`.
+const DIRECTORY_COL_WIDTH: usize = 22;
+
+/// Least width REQUEST / REASON may shrink to before columns are dropped.
+const REQUEST_MIN_WIDTH: u16 = 20;
 pub const COMPANION_DIR: &str = "/tmp/opencode-companion";
 
 /// Candidate state roots, in the same priority order the companion plugin's
@@ -225,6 +226,10 @@ pub struct RawJobRequest {
     pub task_text: Option<String>,
     #[serde(default)]
     pub agent_name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -315,7 +320,14 @@ pub struct JobItem {
     pub status_category: StatusCategory,
     pub type_agent: String,
     pub backend: String,
+    pub model: String,
+    pub started: String,
     pub elapsed: String,
+    /// Time since the log last grew, for active jobs.
+    pub idle: String,
+    /// Tool calls, or `calls/failures` when any failed.
+    pub tools: String,
+    pub failure_reason: Option<String>,
     pub request_first_line: String,
     pub request_full: String,
     pub updated_at: Option<String>,
@@ -352,6 +364,38 @@ impl JobItem {
             (None, None) => "-".to_string(),
         };
 
+        let is_active = status_category == StatusCategory::Active;
+        let log_path = raw.log_file.as_deref().map(Path::new);
+        let log = log_path
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let model = resolve_model(
+            raw.request.as_ref(),
+            raw.backend.as_deref(),
+            log.as_deref(),
+        );
+        let tools = match log.as_deref().map(count_tools) {
+            Some((calls, 0)) => calls.to_string(),
+            Some((calls, failures)) => format!("{calls}/{failures}"),
+            None => "-".to_string(),
+        };
+        let idle = log_path
+            .filter(|_| is_active)
+            .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|t| format_duration_ms(now_ms.saturating_sub(t.as_millis() as u64)))
+            .unwrap_or_else(|| "-".to_string());
+        let started = raw
+            .created_at
+            .as_deref()
+            .and_then(parse_rfc3339_ms)
+            .and_then(|ms| Some(started_label(&local_time(ms)?, &local_time(now_ms)?)))
+            .unwrap_or_else(|| "-".to_string());
+        let failure_reason = raw
+            .error_message
+            .as_deref()
+            .filter(|_| status_category == StatusCategory::Failed)
+            .and_then(summarize_failure);
         let backend = raw.backend.unwrap_or_else(|| "-".to_string());
 
         let elapsed = derive_elapsed(
@@ -359,7 +403,7 @@ impl JobItem {
             raw.elapsed_ms,
             raw.created_at.as_deref(),
             raw.completed_at.as_deref(),
-            status_category == StatusCategory::Active,
+            is_active,
             now_ms,
         );
 
@@ -382,7 +426,12 @@ impl JobItem {
             status_category,
             type_agent,
             backend,
+            model,
+            started,
             elapsed,
+            idle,
+            tools,
+            failure_reason,
             request_first_line,
             request_full,
             updated_at: raw.updated_at,
@@ -400,6 +449,232 @@ impl JobItem {
     }
 }
 
+/// The model a job is running on.
+///
+/// The companion records the dispatched model in `request.model` and never
+/// rewrites it. When a job falls back it only updates the top-level `backend`,
+/// so a backend that differs from the requested one means `request.model` is
+/// stale and the log holds the real name.
+fn resolve_model(
+    request: Option<&RawJobRequest>,
+    backend: Option<&str>,
+    log: Option<&str>,
+) -> String {
+    // Review jobs carry no request, so nothing says what they ran on.
+    let Some(request) = request else {
+        return "-".to_string();
+    };
+    if let (Some(current), Some(requested)) = (backend, request.backend.as_deref()) {
+        if current != requested {
+            return log
+                .and_then(|log| fallback_model(log, current))
+                .unwrap_or_else(|| "unknown".to_string());
+        }
+    }
+    match request.model.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() => m.to_string(),
+        // An explicit --backend dispatch names no model; the backend picks it.
+        _ if request.backend.is_some() => "default".to_string(),
+        _ => "-".to_string(),
+    }
+}
+
+/// Model named by the companion's "Falling back to <agent> on <backend>
+/// (<model>)." log line. The first match is the job's own fallback; later ones
+/// come from seats in the review loop.
+fn fallback_model(log: &str, backend: &str) -> Option<String> {
+    let on_backend = format!(" on {backend} (");
+    log.lines().find_map(|line| {
+        let (_, tail) = line.rsplit_once("Falling back to ")?;
+        let (_, tail) = tail.split_once(&on_backend)?;
+        let (model, _) = tail.split_once(')')?;
+        (!model.is_empty()).then(|| model.to_string())
+    })
+}
+
+/// (calls, failures) from the companion's `tool:` log lines. Each call logs a
+/// start line, then a `completed` or `failed` line.
+fn count_tools(log: &str) -> (usize, usize) {
+    let (mut calls, mut failures) = (0, 0);
+    for line in log.lines() {
+        // Untimestamped lines are the tail of a multi-line message.
+        let (Some(_), body) = extract_timestamp(line) else {
+            continue;
+        };
+        let Some(rest) = body.strip_prefix("tool:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let outcome = rest.split_once(char::is_whitespace).map_or("", |(_, o)| o);
+        if outcome.starts_with("failed") {
+            failures += 1;
+        } else if !rest.is_empty() && !outcome.starts_with("completed") {
+            calls += 1;
+        }
+    }
+    (calls, failures)
+}
+
+/// Short cause for a failed job's row. The detail pane keeps the full error.
+fn summarize_failure(error: &str) -> Option<String> {
+    let error = error.trim();
+    if let Some((primary, fallback)) = error
+        .strip_prefix("Both models failed. ")
+        .and_then(|e| e.split_once(". Fallback ("))
+    {
+        // Both halves read "<label>): <message>".
+        let cause = |half: &str| summarize_failure(half.split_once("): ").map_or(half, |(_, m)| m));
+        return match (cause(primary), cause(fallback)) {
+            (Some(p), Some(f)) => Some(format!("{p}; fallback: {f}")),
+            (p, f) => p.or(f),
+        };
+    }
+
+    // The bracketed tail is ids and raw stderr, which can mention anything.
+    let message = [" [conversation ", " [thread ", " [stderr: "]
+        .iter()
+        .filter_map(|marker| error.find(marker))
+        .min()
+        .map_or(error, |end| &error[..end]);
+    let lower = message.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    let with_detail = |label: &str, detail: Option<&str>| match detail {
+        Some(d) if !d.is_empty() => format!("{label} ({d})"),
+        _ => label.to_string(),
+    };
+    let word_after = |marker: &str| {
+        let (_, rest) = message.split_once(marker)?;
+        rest.split_whitespace().next()
+    };
+
+    if has(&["with no stream activity"]) {
+        return Some(with_detail("idle timeout", word_after("killed after ")));
+    }
+    if has(&["whole-job deadline exceeded"]) {
+        let limit = word_after("deadline exceeded (").map(|w| w.trim_end_matches(')'));
+        return Some(with_detail("job deadline", limit));
+    }
+    if has(&["wall-clock cap"]) {
+        return Some(with_detail("time cap", word_after("cap of ")));
+    }
+    if has(&["quota", "rate limit", "usage limit", "resource_exhausted"]) {
+        // "2h31m0s." -> "2h31m"
+        let resets = word_after("Resets in ").map(|w| {
+            let w = w.trim_end_matches('.');
+            w.rfind('m').map_or(w, |i| &w[..=i])
+        });
+        return Some(match resets {
+            Some(t) => format!("quota (resets {t})"),
+            None => "quota".to_string(),
+        });
+    }
+    if lower.contains("model") && has(&["not supported", "not found", "does not exist", "unsupported"])
+    {
+        let name = message.split(['\'', '`', '"']).nth(1);
+        return Some(with_detail("bad model", name));
+    }
+    let first = message.lines().next().unwrap_or("").trim();
+    (!first.is_empty()).then(|| first.to_string())
+}
+
+fn local_time(ms: u64) -> Option<libc::tm> {
+    let secs = libc::time_t::try_from(ms / 1000).ok()?;
+    let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for the call, and localtime_r fills
+    // `out` whenever it returns non-null.
+    unsafe {
+        if libc::localtime_r(&secs, out.as_mut_ptr()).is_null() {
+            return None;
+        }
+        Some(out.assume_init())
+    }
+}
+
+/// Clock time for a job started today, the date for anything older.
+fn started_label(started: &libc::tm, now: &libc::tm) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if (started.tm_year, started.tm_yday) == (now.tm_year, now.tm_yday) {
+        return format!("{:02}:{:02}", started.tm_hour, started.tm_min);
+    }
+    let month = MONTHS.get(started.tm_mon as usize).unwrap_or(&"?");
+    format!("{month} {}", started.tm_mday)
+}
+
+/// `task-my88ihs3-r2skqi` -> `my88ihs3`. The timestamp part tells rows apart;
+/// the detail pane has the full ID.
+fn short_id(id: &str) -> &str {
+    match id.rsplit('-').nth(1) {
+        Some(ts) if id.split('-').count() >= 3 && !ts.is_empty() => ts,
+        _ => id,
+    }
+}
+
+/// `~/self_projects/projects/torchtyc` -> `~/…/torchtyc`.
+fn compact_dir(path: &str, home: Option<&str>) -> String {
+    let short = abbreviate_path(path.trim_end_matches('/'), home, usize::MAX);
+    let parts: Vec<&str> = short.split('/').collect();
+    let short = if parts.len() > 3 || (parts.len() == 3 && parts[0] == "~") {
+        format!("{}/…/{}", parts[0], parts[parts.len() - 1])
+    } else {
+        short
+    };
+    abbreviate_path(&short, None, DIRECTORY_COL_WIDTH)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Status,
+    Directory,
+    Id,
+    Agent,
+    Backend,
+    Model,
+    Started,
+    Elapsed,
+    Idle,
+    Tools,
+    Request,
+}
+
+impl Column {
+    fn header_and_width(self) -> (&'static str, u16) {
+        match self {
+            Column::Status => ("STATUS", 13),
+            Column::Directory => ("DIRECTORY", DIRECTORY_COL_WIDTH as u16),
+            Column::Id => ("ID", 8),
+            Column::Agent => ("AGENT", 9),
+            Column::Backend => ("BACKEND", 8),
+            Column::Model => ("MODEL", 15),
+            Column::Started => ("STARTED", 7),
+            Column::Elapsed => ("ELAPSED", 8),
+            Column::Idle => ("IDLE", 7),
+            Column::Tools => ("TOOLS", 7),
+            Column::Request => ("REQUEST / REASON", REQUEST_MIN_WIDTH),
+        }
+    }
+}
+
+/// Columns that fit in `width`, giving up the least useful first so that a
+/// narrow terminal shows fewer columns, not a row of cut-off ones.
+fn visible_columns(width: u16, show_directory: bool) -> Vec<Column> {
+    use Column::*;
+    let mut columns = vec![
+        Status, Directory, Id, Agent, Backend, Model, Started, Elapsed, Idle, Tools, Request,
+    ];
+    columns.retain(|c| show_directory || *c != Directory);
+    for drop in [Started, Backend, Model, Agent, Tools, Idle, Directory, Elapsed] {
+        // One column of spacing each, plus borders and the highlight symbol.
+        let needed: u16 = columns.iter().map(|c| c.header_and_width().1 + 1).sum::<u16>() + 3;
+        if needed <= width {
+            break;
+        }
+        columns.retain(|c| *c != drop);
+    }
+    columns
+}
+
 pub fn matches_filter(job: &JobItem, query: &str) -> bool {
     let q = query.to_lowercase();
     if q.is_empty() {
@@ -409,6 +684,11 @@ pub fn matches_filter(job: &JobItem, query: &str) -> bool {
         || job.status.to_lowercase().contains(&q)
         || job.type_agent.to_lowercase().contains(&q)
         || job.backend.to_lowercase().contains(&q)
+        || job.model.to_lowercase().contains(&q)
+        || job
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.to_lowercase().contains(&q))
         || job.request_first_line.to_lowercase().contains(&q)
         || job.request_full.to_lowercase().contains(&q)
 }
@@ -1197,6 +1477,24 @@ fn detail_header_sep(inner_width: u16, label: &str) -> Line<'static> {
 /// timestamp column so a continuation is obvious at a glance.
 const TRACE_WRAP_INDENT: usize = 9;
 
+/// Free text for the detail pane: word-wrapped, or with wrap off one row per
+/// source line, cut with an ellipsis where it overflows.
+fn fit_text(text: &str, max_width: usize, wrap: bool) -> Vec<String> {
+    if wrap || max_width == 0 {
+        return wrap_text(text, max_width);
+    }
+    text.lines()
+        .map(|line| {
+            let line = line.trim_end();
+            if line.width() <= max_width {
+                line.to_string()
+            } else {
+                format!("{}\u{2026}", take_width(line, max_width - 1))
+            }
+        })
+        .collect()
+}
+
 fn load_detail_lines(job: &JobItem, inner_width: u16, wrap: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
@@ -1217,7 +1515,7 @@ fn load_detail_lines(job: &JobItem, inner_width: u16, wrap: bool) -> Vec<Line<'s
             Style::default().fg(DIM),
         )));
     } else {
-        let wrapped = wrap_text(&job.request_full, inner_width as usize);
+        let wrapped = fit_text(&job.request_full, inner_width as usize, wrap);
         for wrap_line in wrapped {
             lines.push(Line::from(Span::raw(wrap_line)));
         }
@@ -1264,7 +1562,7 @@ fn load_detail_lines(job: &JobItem, inner_width: u16, wrap: bool) -> Vec<Line<'s
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Unknown error");
-        for wrap_line in wrap_text(err_msg, inner_width as usize) {
+        for wrap_line in fit_text(err_msg, inner_width as usize, wrap) {
             lines.push(Line::from(Span::styled(
                 wrap_line,
                 Style::default().fg(ERROR),
@@ -1282,7 +1580,7 @@ fn load_detail_lines(job: &JobItem, inner_width: u16, wrap: bool) -> Vec<Line<'s
                     if let Some(rendered) = res.rendered.filter(|r| !r.trim().is_empty()) {
                         lines.push(detail_header_sep(inner_width, " Result "));
 
-                        let wrapped = wrap_text(&rendered, inner_width as usize);
+                        let wrapped = fit_text(&rendered, inner_width as usize, wrap);
                         for wrap_line in wrapped {
                             lines.push(Line::from(Span::raw(wrap_line)));
                         }
@@ -1305,7 +1603,7 @@ fn load_detail_lines(job: &JobItem, inner_width: u16, wrap: bool) -> Vec<Line<'s
                 " Agent Output "
             };
             lines.push(detail_header_sep(inner_width, label));
-            for wrap_line in wrap_text(output, inner_width as usize) {
+            for wrap_line in fit_text(output, inner_width as usize, wrap) {
                 lines.push(Line::from(Span::raw(wrap_line)));
             }
         }
@@ -2438,77 +2736,55 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
             .style(Style::default().fg(DIM));
         frame.render_widget(empty_text, table_area);
     } else {
-        let show_workspace_columns = app.should_show_workspace_columns();
-        let (widths, header_cells) = if show_workspace_columns {
-            (
-                vec![
-                    Constraint::Length(13),
-                    Constraint::Length(18),
-                    Constraint::Length(DIRECTORY_COL_WIDTH as u16),
-                    Constraint::Length(20),
-                    Constraint::Length(12),
-                    Constraint::Length(9),
-                    Constraint::Length(8),
-                    Constraint::Min(10),
-                ],
-                vec![
-                    "STATUS",
-                    "WORKSPACE",
-                    "DIRECTORY",
-                    "ID",
-                    "TYPE/AGENT",
-                    "BACKEND",
-                    "ELAPSED",
-                    "REQUEST",
-                ],
-            )
-        } else {
-            (
-                vec![
-                    Constraint::Length(13),
-                    Constraint::Length(20),
-                    Constraint::Length(12),
-                    Constraint::Length(9),
-                    Constraint::Length(8),
-                    Constraint::Min(10),
-                ],
-                vec![
-                    "STATUS",
-                    "ID",
-                    "TYPE/AGENT",
-                    "BACKEND",
-                    "ELAPSED",
-                    "REQUEST",
-                ],
-            )
-        };
+        let columns = visible_columns(table_area.width, app.should_show_workspace_columns());
+        let widths = columns.iter().map(|c| match c {
+            Column::Request => Constraint::Min(REQUEST_MIN_WIDTH),
+            c => Constraint::Length(c.header_and_width().1),
+        });
+        let header_cells = columns.iter().map(|c| c.header_and_width().0);
 
         let home = std::env::var("HOME").ok();
         let rows: Vec<Row> = app
             .jobs
             .iter()
             .map(|job| {
-                let status_style = job.status_category.style();
-                let mut cells = vec![Cell::from(job.status.as_str()).style(status_style)];
-                if show_workspace_columns {
-                    let info = app.job_workspaces.get(&job.id);
-                    let ws_label = info.map(|w| w.label.as_str()).unwrap_or("-");
-                    cells.push(Cell::from(ws_label));
-
-                    // A workspace with no recorded path is why `c` cannot clear
-                    // it, so the column says so rather than leaving a blank.
-                    let dir = match info.and_then(|w| w.path.as_deref()) {
-                        Some(p) => abbreviate_path(p, home.as_deref(), DIRECTORY_COL_WIDTH),
-                        None => "-".to_string(),
-                    };
-                    cells.push(Cell::from(dir).style(Style::default().fg(DIM)));
-                }
-                cells.push(Cell::from(job.id.as_str()));
-                cells.push(Cell::from(job.type_agent.as_str()));
-                cells.push(Cell::from(job.backend.as_str()));
-                cells.push(Cell::from(job.elapsed.as_str()));
-                cells.push(Cell::from(job.request_first_line.as_str()));
-                Row::new(cells)
+                Row::new(columns.iter().map(|column| match column {
+                    Column::Status => {
+                        Cell::from(job.status.as_str()).style(job.status_category.style())
+                    }
+                    Column::Directory => {
+                        // Jobs the companion ran here have no entry of their own.
+                        let dir = match app.job_workspaces.get(&job.id) {
+                            Some(info) => match info.path.as_deref() {
+                                Some(p) => compact_dir(p, home.as_deref()),
+                                // No recorded path is why `c` cannot clear it.
+                                None => "-".to_string(),
+                            },
+                            None => app
+                                .known_workspace_root()
+                                .map_or("-".to_string(), |p| compact_dir(p, home.as_deref())),
+                        };
+                        Cell::from(dir).style(Style::default().fg(DIM))
+                    }
+                    Column::Id => Cell::from(short_id(&job.id)),
+                    Column::Agent => {
+                        Cell::from(job.type_agent.rsplit('/').next().unwrap_or_default())
+                    }
+                    Column::Backend => Cell::from(job.backend.as_str()),
+                    Column::Model => {
+                        Cell::from(job.model.strip_prefix("gemini-").unwrap_or(&job.model))
+                    }
+                    Column::Started => Cell::from(job.started.as_str()),
+                    Column::Elapsed => Cell::from(job.elapsed.as_str()),
+                    Column::Idle => Cell::from(job.idle.as_str()),
+                    Column::Tools => Cell::from(job.tools.as_str()),
+                    Column::Request => match &job.failure_reason {
+                        Some(reason) => {
+                            Cell::from(reason.as_str()).style(Style::default().fg(ERROR))
+                        }
+                        None => Cell::from(job.request_first_line.as_str()),
+                    },
+                }))
             })
             .collect();
 
@@ -2627,7 +2903,10 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(detail_border_style)
-            .title(" Detail ");
+            .title(match app.selected_job() {
+                Some(job) if !job.model.is_empty() => format!(" Detail | model: {} ", job.model),
+                _ => " Detail ".to_string(),
+            });
 
         let detail_paragraph = Paragraph::new(visible_lines).block(detail_block);
 
@@ -3252,6 +3531,7 @@ mod tests {
             request: Some(RawJobRequest {
                 task_text: Some("First line of task\nSecond line".to_string()),
                 agent_name: Some("coder".to_string()),
+                ..Default::default()
             }),
             error_message: None,
             agent_output: None,
@@ -3598,6 +3878,189 @@ mod tests {
 
         // Non-match
         assert!(!matches_filter(&job, "nonexistent"));
+    }
+
+    fn job_from_json(json: serde_json::Value) -> JobItem {
+        JobItem::from_raw_at(serde_json::from_value(json).unwrap(), 0)
+    }
+
+    #[test]
+    fn test_model_comes_from_the_request() {
+        let job = job_from_json(serde_json::json!({
+            "id": "a", "backend": "agy",
+            "request": {"model": "gemini-helium-high", "backend": "agy"}
+        }));
+        assert_eq!(job.model, "gemini-helium-high");
+        assert!(matches_filter(&job, "HELIUM"));
+
+        // Explicit --backend dispatches record no model.
+        let job = job_from_json(serde_json::json!({
+            "id": "b", "backend": "agy", "request": {"backend": "agy"}
+        }));
+        assert_eq!(job.model, "default");
+
+        // Review jobs record no request at all.
+        let job = job_from_json(serde_json::json!({"id": "c", "backend": "agy"}));
+        assert_eq!(job.model, "-");
+    }
+
+    #[test]
+    fn test_model_after_fallback_comes_from_the_log() {
+        let log = std::env::temp_dir().join(format!("oco-tui-model-{}.log", std::process::id()));
+        std::fs::write(
+            &log,
+            "[t] Primary unreachable (quota reached.\nAGY_ERROR: {}]). Falling back to coder on codex (gpt-6.2-sol).\n\
+             [t] Primary unreachable (x). Falling back to reviewer on codex (other).\n",
+        )
+        .unwrap();
+        let raw = |path: &str| {
+            serde_json::json!({
+                "id": "a", "backend": "codex", "logFile": path,
+                "request": {"model": "gemini-helium-high", "backend": "agy"}
+            })
+        };
+        let found = job_from_json(raw(log.to_str().unwrap())).model;
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(found, "gpt-6.2-sol");
+        // Without the log, never show the stale primary model.
+        assert_eq!(job_from_json(raw("/nonexistent.log")).model, "unknown");
+    }
+
+    #[test]
+    fn test_render_model_column_when_wide_and_always_in_detail_title() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::default();
+        app.loading = false;
+        app.jobs = vec![JobItem {
+            id: "task-1".to_string(),
+            backend: "agy".to_string(),
+            model: "gemini-4-hydrogen-high".to_string(),
+            ..Default::default()
+        }];
+        app.table_state.select(Some(0));
+        for (width, column) in [(140, true), (90, false)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            terminal.draw(|f| render_ui(f, &mut app)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("model: gemini-4-hydrogen-high"));
+            assert_eq!(text.contains("MODEL"), column);
+            // The column shortens the name; the title keeps it whole.
+            let count = text.matches("4-hydrogen-high").count();
+            assert_eq!(count, if column { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn test_summarize_failure() {
+        for (error, expected) in [
+            (
+                "agy run killed after 10m with no stream activity (AGY_IDLE_TIMEOUT_MS=600000) \
+                 [conversation c3f5] [stderr: quota\nerror: interrupted]",
+                "idle timeout (10m)",
+            ),
+            (
+                "agy run ERROR: Individual quota reached. Please upgrade your subscription to \
+                 increase your limits. Resets in 2h31m0s. [conversation 0b38]",
+                "quota (resets 2h31m)",
+            ),
+            (
+                "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.",
+                "bad model (gpt-6.2-sol)",
+            ),
+            (
+                "Both models failed. Primary (coder): agy run ERROR: Individual quota reached. \
+                 Resets in 2h31m0s. [conversation 0b38]. Fallback (gpt-6.2-sol): The \
+                 'gpt-6.2-sol' model is not supported when using Codex. [stderr: Reading]",
+                "quota (resets 2h31m); fallback: bad model (gpt-6.2-sol)",
+            ),
+            (
+                "agy run skipped: whole-job deadline exceeded (2h)",
+                "job deadline (2h)",
+            ),
+            (
+                "codex run hit the wall-clock cap of 2h (CODEX_EXEC_TIMEOUT_MS=7200000)",
+                "time cap (2h)",
+            ),
+            ("something else\nmore", "something else"),
+        ] {
+            assert_eq!(summarize_failure(error).as_deref(), Some(expected));
+        }
+        assert_eq!(summarize_failure("  "), None);
+    }
+
+    #[test]
+    fn test_count_tools() {
+        let log = "[2026-12-28T11:38:17.045Z] tool: read_file (/a)\n\
+                   [2026-12-28T11:38:17.045Z] tool: read_file completed\n\
+                   [2026-12-28T11:38:17.045Z] tool: update_steps\n\
+                   [2026-12-28T11:38:17.045Z] tool: update_steps completed (1s)\n\
+                   [2026-12-28T11:38:17.045Z] tool: read_file (/b)\n\
+                   [2026-12-28T11:38:17.045Z] tool: read_file failed: nope\n\
+                   tool: quoted (inside a message)\n\
+                   [2026-12-28T11:38:17.045Z] [completed] Job done\n";
+        assert_eq!(count_tools(log), (3, 1));
+    }
+
+    #[test]
+    fn test_started_label_uses_clock_today_and_date_otherwise() {
+        let now = local_time(1_798_520_000_000).unwrap();
+        let mut then = now;
+        (then.tm_hour, then.tm_min) = (9, 5);
+        assert_eq!(started_label(&then, &now), "09:05");
+        (then.tm_yday, then.tm_mon, then.tm_mday) = (now.tm_yday - 1, 11, 3);
+        assert_eq!(started_label(&then, &now), "Dec 3");
+        // Same day of a different year is not today.
+        then = now;
+        then.tm_year -= 1;
+        assert!(!started_label(&then, &now).contains(':'));
+    }
+
+    #[test]
+    fn test_idle_only_for_active_jobs() {
+        let log = std::env::temp_dir().join(format!("oco-tui-idle-{}.log", std::process::id()));
+        std::fs::write(&log, "").unwrap();
+        let job = |status: &str| {
+            let raw = serde_json::json!({"id": "a", "status": status, "logFile": log});
+            JobItem::from_raw_at(serde_json::from_value(raw).unwrap(), now_ms() + 90_000)
+        };
+        let (running, completed) = (job("running"), job("completed"));
+        std::fs::remove_file(&log).unwrap();
+        assert!(running.idle.starts_with("1m 3"), "{}", running.idle);
+        assert_eq!(completed.idle, "-");
+    }
+
+    #[test]
+    fn test_short_id_and_compact_dir() {
+        assert_eq!(short_id("task-my88ihs3-r2skqi"), "my88ihs3");
+        assert_eq!(short_id("adversarial-review-my88ihs3-r2skqi"), "my88ihs3");
+        assert_eq!(short_id("task-123"), "task-123");
+
+        let home = Some("/home/u");
+        assert_eq!(compact_dir("/home/u/a/b/repo", home), "~/…/repo");
+        assert_eq!(compact_dir("/home/u/repo", home), "~/repo");
+        assert_eq!(compact_dir("/home/u", home), "~");
+        assert_eq!(compact_dir("/tmp/x/y/src", home), "/…/src");
+        let long = compact_dir("/home/u/a/a-very-long-repository-name", home);
+        assert_eq!(long.width(), DIRECTORY_COL_WIDTH);
+        assert!(long.ends_with("repository-name"));
+    }
+
+    #[test]
+    fn test_visible_columns_drop_by_priority() {
+        assert_eq!(visible_columns(200, true).len(), 11);
+        assert!(!visible_columns(200, false).contains(&Column::Directory));
+        let narrow = visible_columns(100, false);
+        assert!(narrow.contains(&Column::Model) && !narrow.contains(&Column::Started));
+        assert_eq!(
+            visible_columns(20, true),
+            [Column::Status, Column::Id, Column::Request]
+        );
     }
 
     #[test]
@@ -5267,6 +5730,35 @@ if (ws === "/fail") {{
         assert!(!texts_json.iter().any(|t| t == "Record fallback"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_wrap_toggle_applies_to_every_text_section() {
+        let long = |tag: &str| format!("{tag} {}\nshort", "word ".repeat(30));
+        let job = JobItem {
+            status_category: StatusCategory::Failed,
+            request_full: long("request"),
+            error_message: Some(long("error")),
+            agent_output: Some(long("output")),
+            ..Default::default()
+        };
+        let render = |wrap| -> Vec<String> {
+            load_detail_lines(&job, 40, wrap)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let (wrapped, unwrapped) = (render(true), render(false));
+        for tag in ["request ", "error ", "output "] {
+            let at = |ls: &[String]| ls.iter().position(|l| l.starts_with(tag)).unwrap();
+            // Off: one row per source line, cut with an ellipsis.
+            let i = at(&unwrapped);
+            assert!(unwrapped[i].ends_with('\u{2026}'), "{tag}");
+            assert_eq!(unwrapped[i].width(), 40);
+            assert_eq!(unwrapped[i + 1], "short");
+            // On: the text continues on the next row.
+            assert!(wrapped[at(&wrapped) + 1].starts_with("word"), "{tag}");
+        }
     }
 
     #[test]
