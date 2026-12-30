@@ -49,6 +49,7 @@ in
     # on the user profile via Home Manager (inputs.noctalia.homeModules.default);
     # an extra copy in systemPackages is unnecessary.
     inputs.herdr.packages.${pkgs.stdenv.hostPlatform.system}.default
+    inputs.linear-cli.packages.${pkgs.stdenv.hostPlatform.system}.linear
     drift
     herdr-navigator
     no-mistakes

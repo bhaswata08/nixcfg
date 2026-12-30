@@ -51,6 +51,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    # Linear issues from the command line (`linear`). `stable` follows releases.
+    linear-cli = {
+      url = "github:schpet/linear-cli/stable";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     # YouTube Music terminal client.
     drift = {
       url = "github:drift-hq/drift";
