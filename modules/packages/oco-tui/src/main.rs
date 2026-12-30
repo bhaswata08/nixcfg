@@ -329,7 +329,10 @@ pub struct JobItem {
     pub elapsed: String,
     /// Time since the log last grew, for active jobs.
     pub idle: String,
-    /// Tool calls, or `calls/failures` when any failed.
+    /// Sum of log silences longer than `IDLE_GAP_MS`, including the current one
+    /// for active jobs.
+    pub total_idle: String,
+    /// Passed tool calls, or `passed/failed` when any failed.
     pub tools: String,
     pub failure_reason: Option<String>,
     pub request_first_line: String,
@@ -378,7 +381,7 @@ impl JobItem {
         });
         let tools = match log.as_deref().map(count_tools) {
             Some((calls, 0)) => calls.to_string(),
-            Some((calls, failures)) => format!("{calls}/{failures}"),
+            Some((calls, failures)) => format!("{}/{failures}", calls.saturating_sub(failures)),
             None => "-".to_string(),
         };
         let idle = log_path
@@ -386,6 +389,11 @@ impl JobItem {
             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|t| format_duration_ms(now_ms.saturating_sub(t.as_millis() as u64)))
+            .unwrap_or_else(|| "-".to_string());
+        let total_idle = log
+            .as_deref()
+            .and_then(|log| total_idle_ms(log, is_active.then_some(now_ms)))
+            .map(|ms| if ms == 0 { "0s".to_string() } else { format_duration_ms(ms) })
             .unwrap_or_else(|| "-".to_string());
         let started = raw
             .created_at
@@ -432,6 +440,7 @@ impl JobItem {
             started,
             elapsed,
             idle,
+            total_idle,
             tools,
             failure_reason,
             request_first_line,
@@ -515,6 +524,35 @@ fn count_tools(log: &str) -> (usize, usize) {
         }
     }
     (calls, failures)
+}
+
+/// Log silences shorter than this are normal turn pacing, not idling.
+const IDLE_GAP_MS: u64 = 30_000;
+
+/// Total time the log sat silent for longer than `IDLE_GAP_MS`. With `now_ms`
+/// (an active job), the silence since the last line counts too. `None` when
+/// the log has no timestamped lines.
+fn total_idle_ms(log: &str, now_ms: Option<u64>) -> Option<u64> {
+    let mut stamps = log.lines().filter_map(|line| {
+        let inside = line.trim().strip_prefix('[')?.split_once(']')?.0;
+        parse_rfc3339_ms(inside)
+    });
+    let mut last = stamps.next()?;
+    let mut idle = 0;
+    let mut add_gap = |from: u64, to: u64| {
+        let gap = to.saturating_sub(from);
+        if gap > IDLE_GAP_MS {
+            idle += gap;
+        }
+    };
+    for t in stamps {
+        add_gap(last, t);
+        last = last.max(t);
+    }
+    if let Some(now) = now_ms {
+        add_gap(last, now);
+    }
+    Some(idle)
 }
 
 /// Short cause for a failed job's row. The detail pane keeps the full error.
@@ -642,6 +680,7 @@ enum Column {
     Started,
     Elapsed,
     Idle,
+    TotalIdle,
     Tools,
     Request,
 }
@@ -658,7 +697,8 @@ impl Column {
             Column::Started => ("STARTED", 7),
             Column::Elapsed => ("ELAPSED", 8),
             Column::Idle => ("IDLE", 7),
-            Column::Tools => ("TOOLS", 7),
+            Column::TotalIdle => ("TOT IDLE", 8),
+            Column::Tools => ("TOOLS(PASS/FAIL)", 16),
             Column::Request => ("REQUEST / REASON", REQUEST_MIN_WIDTH),
         }
     }
@@ -669,10 +709,10 @@ impl Column {
 fn visible_columns(width: u16, show_directory: bool) -> Vec<Column> {
     use Column::*;
     let mut columns = vec![
-        Status, Directory, Id, Agent, Backend, Model, Started, Elapsed, Idle, Tools, Request,
+        Status, Directory, Id, Agent, Backend, Model, Started, Elapsed, Idle, TotalIdle, Tools, Request,
     ];
     columns.retain(|c| show_directory || *c != Directory);
-    for drop in [Started, Backend, Model, Agent, Tools, Idle, Directory, Elapsed] {
+    for drop in [Started, Backend, TotalIdle, Model, Agent, Tools, Idle, Directory, Elapsed] {
         // One column of spacing each, plus borders and the highlight symbol.
         let needed: u16 = columns.iter().map(|c| c.header_and_width().1 + 1).sum::<u16>() + 3;
         if needed <= width {
@@ -2788,6 +2828,7 @@ fn render_ui(frame: &mut Frame, app: &mut App) {
                     Column::Started => Cell::from(job.started.as_str()),
                     Column::Elapsed => Cell::from(job.elapsed.as_str()),
                     Column::Idle => Cell::from(job.idle.as_str()),
+                    Column::TotalIdle => Cell::from(job.total_idle.as_str()),
                     Column::Tools => Cell::from(job.tools.as_str()),
                     Column::Request => match &job.failure_reason {
                         Some(reason) => {
@@ -4078,6 +4119,21 @@ mod tests {
     }
 
     #[test]
+    fn test_total_idle_counts_only_long_silences() {
+        let log = "[2026-12-30T10:00:00.000Z] [starting] Job started\n\
+                   [2026-12-30T10:00:20.000Z] tool: read_file (/a)\n\
+                   [2026-12-30T10:01:20.000Z] tool: read_file completed\n\
+                   continuation without a timestamp\n\
+                   [2026-12-30T10:01:50.000Z] agent: done\n";
+        // 20s and 30s gaps are pacing; the 60s gap is idle.
+        assert_eq!(total_idle_ms(log, None), Some(60_000));
+        let last = parse_rfc3339_ms("2026-12-30T10:01:50.000Z").unwrap();
+        assert_eq!(total_idle_ms(log, Some(last + 45_000)), Some(105_000));
+        assert_eq!(total_idle_ms(log, Some(last + 10_000)), Some(60_000));
+        assert_eq!(total_idle_ms("no stamps here\n", None), None);
+    }
+
+    #[test]
     fn test_short_id_and_compact_dir() {
         assert_eq!(short_id("task-my88ihs3-r2skqi"), "my88ihs3");
         assert_eq!(short_id("adversarial-review-my88ihs3-r2skqi"), "my88ihs3");
@@ -4095,10 +4151,11 @@ mod tests {
 
     #[test]
     fn test_visible_columns_drop_by_priority() {
-        assert_eq!(visible_columns(200, true).len(), 11);
+        assert_eq!(visible_columns(200, true).len(), 12);
         assert!(!visible_columns(200, false).contains(&Column::Directory));
-        let narrow = visible_columns(100, false);
+        let narrow = visible_columns(110, false);
         assert!(narrow.contains(&Column::Model) && !narrow.contains(&Column::Started));
+        assert!(!narrow.contains(&Column::TotalIdle));
         assert_eq!(
             visible_columns(20, true),
             [Column::Status, Column::Id, Column::Request]
